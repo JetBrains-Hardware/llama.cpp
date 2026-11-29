@@ -821,6 +821,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+            // If a lazy grammar just triggered on draft[i] and the next speculative position was already
+            // sampled on the backend without grammar constraints, stop accepting here so the caller
+            // can bypass backend sampling and run grammar-constrained sampling from the next token onward.
+            if (!common_sampler_backend_sampling_ready(gsmpl) && llama_get_sampled_token_ith(ctx, idxs[i + 1]) != LLAMA_TOKEN_NULL) {
+                return result;
+            }
             continue;
         }
 
