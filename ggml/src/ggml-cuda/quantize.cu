@@ -734,17 +734,18 @@ static __global__ void quantize_mmq_few_id_q8_1(
         }
     }
 
-    const int     e  = expert_of(blockIdx.x);
-    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
-    if (e < 0 || i0 >= ne00) {
+    const int     e        = expert_of(blockIdx.x);
+    const int64_t ne00_pad = GGML_PAD(ne00, QK_K);
+    const int64_t i0       = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
+    if (e < 0 || i0 >= ne00_pad) {
         return;
     }
     const int    it = blockIdx.x / n_expert_used;
     const int    is = blockIdx.x % n_expert_used;
-    const float4 xi = *(const float4 *) (x + it*s12 + (is % ne11)*s11 + i0);
+    const float4 xi = i0 < ne00 ? *(const float4 *) (x + it*s12 + (is % ne11)*s11 + i0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     const int r = rank(blockIdx.x, e);
-    int4 * yg = vy + (int64_t(pair0[e] + r/MMQ_FEW_NCOLS)*(ne00/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
+    int4 * yg = vy + (int64_t(pair0[e] + r/MMQ_FEW_NCOLS)*(ne00_pad/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
     quantize_mmq_few_store<ds_layout>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
 }
 
@@ -774,10 +775,11 @@ void quantize_mmq_few_q8_1_cuda(
 void quantize_mmq_few_id_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream) {
-    GGML_ASSERT(ne00 % QK_K == 0);
+    GGML_ASSERT(ne00 % (QK_K/2) == 0);
     GGML_ASSERT(n_tokens <= 32); // one bit per token
 
-    const int64_t block_num_y   = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const int64_t ne00_pad      = GGML_PAD(ne00, QK_K);
+    const int64_t block_num_y   = (ne00_pad + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const size_t  nbytes_shared = (2*n_experts + 1)*sizeof(int);
     GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
     const dim3 num_blocks(n_tokens*n_expert_used, block_num_y, 1);
