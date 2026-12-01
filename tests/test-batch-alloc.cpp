@@ -871,6 +871,35 @@ static void test_keep_tail(testing & t) {
 static void test_mrope(testing & t) {
     llama_vocab vocab;
 
+    t.test("cache_rows_keep_image_coordinates_across_splits_and_retry", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 4);
+        for (int i = 0; i < 6; ++i) {
+            const llama_pos pos[4] = {10, 10 + i/3, 10 + i%3, 0};
+            bb.add_embd(pos, {0}, i == 5);
+        }
+        llama_batch_allocr ba(4);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        const std::vector<llama_pos> rows = {10, 11, 12, 13, 14, 15};
+        ba.set_pos_cache(rows);
+        ba.set_pos_cache(rows); // retry must retain the original positions
+        t.assert_equal(10, ba.seq_pos_min(0));
+        t.assert_equal(15, ba.seq_pos_max(0));
+        for (int split = 0; split < 3; ++split) {
+            const llama_ubatch ub = ba.split_simple(2);
+            t.assert_true(ub.pos_rope != nullptr);
+            for (int i = 0; i < 2; ++i) {
+                const int idx = 2*split + i;
+                t.assert_equal(10 + idx, ub.pos[i]);
+                t.assert_equal(10, ub.pos_rope[i]);
+                t.assert_equal(10 + idx/3, ub.pos_rope[2 + i]);
+                t.assert_equal(10 + idx%3, ub.pos_rope[4 + i]);
+                t.assert_equal(0, ub.pos_rope[6 + i]);
+            }
+        }
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true("next batch must not inherit the remapping", ba.split_simple(6).pos_rope == nullptr);
+    });
+
     t.test("pos_layout_and_split", [&](testing & t) {
         const uint32_t n_pos  = 4;
         const uint32_t n_embd = 2;

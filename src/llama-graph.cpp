@@ -279,11 +279,12 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
+        const llama_pos * pos_rope = ubatch->pos_rope ? ubatch->pos_rope : ubatch->pos;
         const int64_t n_tokens = ubatch->n_tokens;
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
-            ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
+            ggml_backend_tensor_set(pos, pos_rope, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
             return;
         }
 
@@ -304,7 +305,7 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
             const bool is_embd = ubatch->is_mixed() ? ubatch->type[i] != 0 : true;
             for (int64_t s = 0; s < 4; ++s) {
                 const int64_t slot = is_embd ? slot_of_section[s] : s;
-                pos_data[s*n_tokens + i] = ubatch->pos[slot*n_tokens + i];
+                pos_data[s*n_tokens + i] = pos_rope[slot*n_tokens + i];
             }
         }
         ggml_backend_tensor_set(pos, pos_data.data(), 0, pos_data.size()*ggml_element_size(pos));
