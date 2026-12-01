@@ -207,10 +207,10 @@ public:
                 mctx->set_input_kvq_scr(mask_scr.raw, ubatch, n_host, scr_r0);
             }
             if (scr_set_pos && scr_set_pos->buffer) {
-                const int64_t off = store->scr_tail_off();
+                const int64_t off = store->scr_tiled() ? store->scr_tail_off() - scr_r0 : 0;
                 std::vector<int32_t> pos(ubatch->n_tokens);
                 for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-                    pos[i] = (int32_t) (off + ubatch->pos[i] - scr_r0);
+                    pos[i] = (int32_t) (off + ubatch->pos[i]);
                 }
                 ggml_backend_tensor_set(scr_set_pos, pos.data(), 0, pos.size()*sizeof(int32_t));
             }
@@ -243,6 +243,9 @@ public:
             res &= codes_gen == store->codes_gen();
             res &= packed_small == all_packed;
             res &= scratch == kvq_use_scratch(p, store, packed_small);
+            if (res && scratch) {
+                res &= (scr_set_pos != nullptr) == (store->scr_tiled() || gparams.ubatch.pos_rope != nullptr);
+            }
             const int64_t n_mask = n_coarse + mctx->get_attn()->get_n_kv();
             if (res && packed_small) {
                 res &= mask_attn.raw->ne[0] == n_mask;
@@ -534,7 +537,7 @@ llama_model_qwen35::llm_graph_input_kvq * llama_model_qwen35::graph::build_inp_k
                 ggml_set_input(inp->mask_scr.raw);
                 ggml_set_name(inp->mask_scr.raw, "kvq_mask_scr");
             }
-            if (inp->store->scr_tiled()) {
+            if (inp->store->scr_tiled() || ubatch.pos_rope) {
                 inp->scr_set_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
                 ggml_set_input(inp->scr_set_pos);
                 ggml_set_name(inp->scr_set_pos, "kvq_scr_set_pos");
@@ -556,7 +559,7 @@ llama_model_qwen35::llm_graph_input_kvq * llama_model_qwen35::graph::build_inp_k
             inp->mask_scr.raw  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, inp->mask_scr.n_kv, n_tokens);
             ggml_set_input(inp->mask_scr.raw);
             ggml_set_name(inp->mask_scr.raw, "kvq_mask_scr");
-            if (inp->store->scr_tiled()) {
+            {
                 inp->scr_set_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
                 ggml_set_input(inp->scr_set_pos);
                 ggml_set_name(inp->scr_set_pos, "kvq_scr_set_pos");
@@ -758,7 +761,7 @@ ggml_tensor * llama_model_qwen35::graph::build_attn_kvq_scratch(
     // after the readback of the rows of the layer before (the same scratch rows)
     store->build_scr_join(ctx0, gf, sched, il);
     const bool tiled = store->scr_tiled();
-    ggml_tensor * pos = tiled ? inp_kvq->scr_set_pos : ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
+    ggml_tensor * pos = inp_kvq->scr_set_pos ? inp_kvq->scr_set_pos : ggml_view_1d(ctx0, inp_pos, n_tokens, 0);
     ggml_build_forward_expand(gf, store->build_scr_set(ctx0, false, k_cur, pos));
     ggml_build_forward_expand(gf, store->build_scr_set(ctx0, true,  v_cur, pos));
 
