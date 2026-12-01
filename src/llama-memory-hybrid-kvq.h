@@ -177,6 +177,7 @@ private:
     // positions in the sequence: the ring, or the host store when the ring is empty
     llama_pos n_pos(llama_seq_id seq) const;
 
+    bool map_positions(llama_batch_allocr & balloc, const std::vector<llama_seq_id> & bseq);
     llama_pos pos_logical(llama_seq_id seq, llama_pos row) const;
     llama_pos pos_cache(llama_seq_id seq, llama_pos pos) const;
 

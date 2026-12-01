@@ -123,6 +123,10 @@ llama_memory_context_ptr llama_memory_hybrid_kvq::init_batch(llama_batch_allocr 
         }
     }
 
+    if (fitter && !map_positions(balloc, bseq)) {
+        return nullptr;
+    }
+
     // the pages of the chunks of the batch positions first: a full pool fails the batch like a full cache
     std::vector<int32_t> n_pg0(bseq.size(), 0);
     auto release = [&](size_t n) {
@@ -239,6 +243,64 @@ llama_memory_context_ptr llama_memory_hybrid_kvq::init_batch(llama_batch_allocr 
 llama_pos llama_memory_hybrid_kvq::n_pos(llama_seq_id seq) const {
     const llama_pos p = get_mem_attn()->seq_pos_max(seq);
     return std::max<llama_pos>(p + 1, store ? store->n_host(seq) : 0);
+}
+
+bool llama_memory_hybrid_kvq::map_positions(llama_batch_allocr & balloc, const std::vector<llama_seq_id> & bseq) {
+    const llama_rope_type rope_type = llama_model_rope_type(&model);
+    if (rope_type != LLAMA_ROPE_TYPE_IMROPE && rope_type != LLAMA_ROPE_TYPE_MROPE) {
+        return true;
+    }
+    const llama_batch & b = balloc.get_batch();
+    bool needed = b.embd != nullptr;
+    for (llama_seq_id seq : bseq) {
+        needed |= !seqs[seq].pos_rope.empty();
+    }
+    if (!needed) {
+        return true;
+    }
+
+    const llama_pos * original = balloc.get_pos_rope();
+    std::vector<llama_pos> next(seqs.size(), 0);
+    std::vector<std::array<llama_pos, 3>> last(seqs.size());
+    for (llama_seq_id seq : bseq) {
+        next[seq] = n_pos(seq);
+        const auto & map = seqs[seq].pos_rope;
+        GGML_ASSERT(map.empty() || map.size() >= (size_t) next[seq]);
+        const llama_pos p = next[seq] - 1;
+        last[seq] = !map.empty() && p >= 0 ? map[p] : std::array<llama_pos, 3>{p, p, p};
+    }
+
+    std::vector<llama_pos> rows(b.n_tokens);
+    for (int32_t i = 0; i < b.n_tokens; ++i) {
+        const llama_seq_id seq = b.seq_id[i][0];
+        const std::array<llama_pos, 3> cur = { original[i], original[b.n_tokens + i], original[2*b.n_tokens + i] };
+        // Dense causal order must match the M-RoPE mask's (t, y, x) order, also across split image batches.
+        if (cur <= last[seq] || cur[0] < 0 || cur[1] < 0 || cur[2] < 0 || next[seq] >= (llama_pos) n_ctx_max) {
+            LLAMA_LOG_ERROR("%s: KVQ needs increasing (t, y, x) coordinates and fewer than %u cache rows\n", __func__, n_ctx_max);
+            return false;
+        }
+        last[seq] = cur;
+        rows[i] = next[seq]++;
+    }
+
+    for (llama_seq_id seq : bseq) {
+        auto & map = seqs[seq].pos_rope;
+        const llama_pos n = n_pos(seq);
+        if (map.empty()) {
+            map.resize(n);
+            for (llama_pos i = 0; i < n; ++i) {
+                map[i] = {i, i, i};
+            }
+        } else {
+            // A failed prepare or a partially applied batch can leave an unused suffix.
+            map.resize(n);
+        }
+    }
+    for (int32_t i = 0; i < b.n_tokens; ++i) {
+        seqs[b.seq_id[i][0]].pos_rope.push_back({ original[i], original[b.n_tokens + i], original[2*b.n_tokens + i] });
+    }
+    balloc.set_pos_cache(rows);
+    return true;
 }
 
 llama_pos llama_memory_hybrid_kvq::pos_logical(llama_seq_id seq, llama_pos row) const {
