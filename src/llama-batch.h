@@ -70,6 +70,7 @@ struct llama_ubatch {
         std::vector<int32_t>        embd_row;
         std::vector<int32_t>        embd_state_row; // the state is this row of ctx_state_src's h_nextn device buffer, empty if none
         std::vector<llama_pos>      pos;
+        std::vector<llama_pos>      pos_rope;
         std::vector<int32_t>        n_seq_id;
         std::vector<llama_seq_id *> seq_id;      // these point into the seq_id_data below
         std::vector<llama_seq_id>   seq_id_unq;
@@ -85,6 +86,9 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // KVQ can use dense cache positions while RoPE keeps the original image coordinates.
+    const llama_pos * pos_rope = nullptr;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
@@ -174,6 +178,9 @@ public:
 
     const llama_batch & get_batch() const;
 
+    const llama_pos * get_pos_rope() const { return pos_rope.empty() ? batch.pos : pos_rope.data(); }
+    void set_pos_cache(const std::vector<llama_pos> & positions);
+
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
@@ -244,6 +251,7 @@ private:
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below
 
     std::vector<llama_pos>      pos;
+    std::vector<llama_pos>      pos_rope;
     std::vector<int32_t>        n_seq_id;
     std::vector<llama_seq_id *> seq_id;
     std::vector<llama_seq_id>   seq_id_unq;

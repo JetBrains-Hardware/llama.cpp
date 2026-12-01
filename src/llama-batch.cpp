@@ -924,6 +924,7 @@ void llama_batch_allocr::clear() {
     state_row_vec.clear();
     seq_id_data .clear();
     pos         .clear();
+    pos_rope    .clear();
     n_seq_id    .clear();
     seq_id      .clear();
     seq_id_unq  .clear();
@@ -979,6 +980,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->embd_row  .resize(has_row ? n_tokens : 0);
     udata->embd_state_row.resize(has_srow ? n_tokens : 0);
     udata->pos       .resize(n_pos_all);
+    udata->pos_rope  .resize(pos_rope.empty() ? 0 : n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
     udata->seq_id    .resize(n_tokens);
     udata->seq_id_unq.resize(0);
@@ -1020,6 +1022,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         for (size_t j = 0; j < (size_t)n_pos_per_embd; ++j) {
             udata->pos[j*n_tokens + i] = batch.pos[j*batch.n_tokens + idxs[i]];
+            if (!pos_rope.empty()) {
+                udata->pos_rope[j*n_tokens + i] = pos_rope[j*batch.n_tokens + idxs[i]];
+            }
         }
 
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
@@ -1081,6 +1086,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.data         =*/ std::move(udata),
     };
 
+    res.pos_rope = res.data->pos_rope.empty() ? nullptr : res.data->pos_rope.data();
+
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);
 
@@ -1088,6 +1095,22 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     }
 
     return res;
+}
+
+void llama_batch_allocr::set_pos_cache(const std::vector<llama_pos> & positions) {
+    GGML_ASSERT(positions.size() == (size_t) batch.n_tokens);
+    if (pos_rope.empty()) {
+        pos_rope = pos;
+    }
+    for (auto & positions_seq : seq_pos) {
+        positions_seq.clear();
+    }
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        pos[i] = positions[i];
+        for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+            seq_pos[batch.seq_id[i][s]].insert(pos[i]);
+        }
+    }
 }
 
 void llama_batch_allocr::ubatch_print(const llama_ubatch & ubatch, int debug) {
