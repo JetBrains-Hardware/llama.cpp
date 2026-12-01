@@ -79,6 +79,9 @@ public:
     // fit mode: the end of the sequence only, see llama_kvq_fit_params; the rows before p0 that leave the coarse region stay in the host store
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override;
 
+    // Internal rollback uses cache rows, including a failed ubatch inside an image.
+    bool seq_rm_rows(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
     // fit mode: seq_rm of the end per sequence (seq_id -1: every sequence), seq_keep empties the other sequences
     // seq_cp copies a whole sequence (complete chunk pages shared by reference, the last page copied; a range aborts), seq_add and seq_div abort in two-tier mode
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -90,6 +93,7 @@ public:
 
     // tail: the ring is empty when the sequence ends with the rows of the host store
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_pos_min(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -154,6 +158,8 @@ private:
 
     // the state of one sequence (one per sequence of the memory, sized in fit_enable)
     struct seq_state {
+        // Empty for text-only sequences. Pending batch rows can follow the live cache rows.
+        std::vector<std::array<llama_pos, 3>> pos_rope;
         // tail: the positions [0, n_released) are not in the ring (their rows are in the host store)
         llama_pos n_released = 0;
 
@@ -170,6 +176,9 @@ private:
 
     // positions in the sequence: the ring, or the host store when the ring is empty
     llama_pos n_pos(llama_seq_id seq) const;
+
+    llama_pos pos_logical(llama_seq_id seq, llama_pos row) const;
+    llama_pos pos_cache(llama_seq_id seq, llama_pos pos) const;
 
     // positions eligible for coarse fit (keeps the trailing rel_keep positions precise in the ring)
     llama_pos n_fit(llama_pos n) const { return rel_keep > 0 ? std::max<llama_pos>(0, n - rel_keep) : n; }

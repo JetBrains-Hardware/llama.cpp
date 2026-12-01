@@ -2711,7 +2711,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (auto * kvq = dynamic_cast<llama_memory_hybrid_kvq *>(memory.get())) {
+                    kvq->seq_rm_rows(s, pos_min[s], -1);
+                } else {
+                    memory->seq_rm(s, pos_min[s], -1);
+                }
             }
 
             switch (status) {

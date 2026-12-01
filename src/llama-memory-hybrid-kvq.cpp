@@ -241,6 +241,24 @@ llama_pos llama_memory_hybrid_kvq::n_pos(llama_seq_id seq) const {
     return std::max<llama_pos>(p + 1, store ? store->n_host(seq) : 0);
 }
 
+llama_pos llama_memory_hybrid_kvq::pos_logical(llama_seq_id seq, llama_pos row) const {
+    if (row < 0 || seq < 0 || seq >= (llama_seq_id) seqs.size() || seqs[seq].pos_rope.empty()) {
+        return row;
+    }
+    const auto & map = seqs[seq].pos_rope;
+    GGML_ASSERT((size_t) row < map.size());
+    return map[row][0];
+}
+
+llama_pos llama_memory_hybrid_kvq::pos_cache(llama_seq_id seq, llama_pos pos) const {
+    if (pos < 0 || seqs[seq].pos_rope.empty()) {
+        return pos;
+    }
+    const auto & map = seqs[seq].pos_rope;
+    return std::lower_bound(map.begin(), map.end(), pos,
+            [](const std::array<llama_pos, 3> & p, llama_pos value) { return p[0] < value; }) - map.begin();
+}
+
 bool llama_memory_hybrid_kvq::tail_wait(const llama_batch_allocr & balloc, llama_seq_id seq, uint32_t n_tokens) {
     seq_state & sq = seqs[seq];
     const llama_pos p0    = balloc.seq_pos_min(seq);
@@ -390,6 +408,7 @@ void llama_memory_hybrid_kvq::clear(bool data) {
         for (llama_seq_id s = 0; s < (llama_seq_id) seqs.size(); ++s) {
             fitter->remove(s, 0);
             seqs[s].n_released = 0;
+            seqs[s].pos_rope.clear();
         }
         // the sequences hold no rows: their pages go back to the pool
         store->release_all();
@@ -412,10 +431,26 @@ void llama_memory_hybrid_kvq::seq_clear(llama_seq_id seq) {
     }
     fitter->remove(seq, 0);
     seqs[seq].n_released = 0;
+    seqs[seq].pos_rope.clear();
     store->release_from(seq, 0);
 }
 
 bool llama_memory_hybrid_kvq::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (!fitter) {
+        return seq_rm_rows(seq_id, p0, p1);
+    }
+    if (seq_id < 0) {
+        bool ok = true;
+        for (llama_seq_id seq = 0; seq < store->n_seq(); ++seq) {
+            ok = seq_rm(seq, p0, p1) && ok;
+        }
+        return ok;
+    }
+    GGML_ASSERT(seq_id < store->n_seq());
+    return seq_rm_rows(seq_id, pos_cache(seq_id, p0), pos_cache(seq_id, p1));
+}
+
+bool llama_memory_hybrid_kvq::seq_rm_rows(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (fitter) {
         if (seq_id >= store->n_seq()) {
             GGML_ABORT("seq_rm of sequence %d: the two-tier KV cache (--kvq) has %d sequences (n_seq_max)", seq_id, store->n_seq());
@@ -424,7 +459,7 @@ bool llama_memory_hybrid_kvq::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
             // every sequence
             bool ok = true;
             for (llama_seq_id s = 0; s < store->n_seq(); ++s) {
-                ok = seq_rm(s, p0, p1) && ok;
+                ok = seq_rm_rows(s, p0, p1) && ok;
             }
             return ok;
         }
@@ -457,6 +492,10 @@ bool llama_memory_hybrid_kvq::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         // the rows before q0 that leave the coarse region stay in the host store, the next fit_wait fits them again
         fitter->remove(seq, q0, q_fit);
         seqs[seq].n_released = std::min(seqs[seq].n_released, q0);
+        auto & map = seqs[seq].pos_rope;
+        if (!map.empty()) {
+            map.resize(std::min<size_t>(q0, map.size()));
+        }
         // the pages of the chunks without rows go back to the pool, the chunk that keeps rows stays
         const int32_t C = store->n_chunk_rows();
         const int32_t c_end = (q0 + C - 1)/C;
@@ -518,6 +557,7 @@ bool llama_memory_hybrid_kvq::seq_cp_impl(llama_seq_id seq_id_src, llama_seq_id 
     fitter->wait_jobs(src);
     tail_release(src);
     const llama_pos n_src = n_pos(src);
+    p1 = pos_cache(src, p1);
     if (p0 > 0 || (p1 >= 0 && p1 < n_src)) {
         GGML_ABORT("seq_cp of positions [%d, %d) is not supported by the two-tier KV cache (--kvq): it copies a whole sequence ([0, -1), or up to a position at or after its last one, here %d). Copy the whole sequence and remove the end with seq_rm, or run without --kvq.", p0, p1, n_src - 1);
     }
@@ -555,6 +595,10 @@ bool llama_memory_hybrid_kvq::seq_cp_impl(llama_seq_id seq_id_src, llama_seq_id 
     }
     fitter->fork(src, dst);
     seqs[dst].n_released = seqs[src].n_released;
+    seqs[dst].pos_rope = seqs[src].pos_rope;
+    if (!seqs[dst].pos_rope.empty()) {
+        seqs[dst].pos_rope.resize(n_src);
+    }
     store->ring_fork(src, dst, seqs[src].n_released, n_src);
     store->ring_loaded(dst, n_src);
     // the decoding after a copy depends on the memory state, as after the end of a prompt
@@ -627,9 +671,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_kvq::memory_bre
 llama_pos llama_memory_hybrid_kvq::seq_pos_max(llama_seq_id seq_id) const {
     const llama_pos res = llama_memory_hybrid::seq_pos_max(seq_id);
     if (store && seq_id >= 0 && seq_id < store->n_seq() && res < 0 && store->n_host(seq_id) > 0) {
-        return std::min<llama_pos>(store->n_host(seq_id) - 1, get_mem_recr()->seq_pos_max(seq_id));
+        return pos_logical(seq_id, std::min<llama_pos>(store->n_host(seq_id) - 1, get_mem_recr()->seq_pos_max(seq_id)));
     }
-    return res;
+    return pos_logical(seq_id, res);
+}
+
+llama_pos llama_memory_hybrid_kvq::seq_pos_min(llama_seq_id seq_id) const {
+    return pos_logical(seq_id, llama_memory_hybrid::seq_pos_min(seq_id));
 }
 
 // state of the fit mode, one sequence (seq_id -1 is sequence 0 with one sequence, with several an id is needed):
@@ -643,8 +691,9 @@ llama_pos llama_memory_hybrid_kvq::seq_pos_max(llama_seq_id seq_id) const {
 // a plain state starts with the stream count of the attention cache, so neither reader takes the state of the other
 // version 2: the coarse region ends at any row, the host store can hold rows after it
 // version 3: a size per section; rem policy and min rows in the fitter meta
+// version 4: optional M-RoPE coordinates for dense cache rows; version 3 remains readable
 static constexpr uint32_t KVQ_STATE_MAGIC   = 0x5351564b; // "KVQS"
-static constexpr uint32_t KVQ_STATE_VERSION = 3;
+static constexpr uint32_t KVQ_STATE_VERSION = 4;
 
 // counts the bytes a section will write; the sizes are written before the data, the writers cannot seek back
 namespace {
@@ -717,8 +766,9 @@ void llama_memory_hybrid_kvq::state_write(llama_io_write_i & io, llama_seq_id se
         LLAMA_LOG_INFO("%s: waited %.3f s for the fitter, the coarse region has %d rows\n", __func__, t_wait, store->n_coarse(seq));
     }
 
-    io.write(&KVQ_STATE_MAGIC,   sizeof(KVQ_STATE_MAGIC));
-    io.write(&KVQ_STATE_VERSION, sizeof(KVQ_STATE_VERSION));
+    const uint32_t version = seqs[seq].pos_rope.empty() ? 3 : KVQ_STATE_VERSION;
+    io.write(&KVQ_STATE_MAGIC, sizeof(KVQ_STATE_MAGIC));
+    io.write(&version, sizeof(version));
     kvq_section_write(io, "store meta",  [&](llama_io_write_i & w) { store->state_write_meta(seq, w); });
     kvq_section_write(io, "fitter meta", [&](llama_io_write_i & w) { fitter->state_write_meta(seq, w); });
 
@@ -733,6 +783,17 @@ void llama_memory_hybrid_kvq::state_write(llama_io_write_i & io, llama_seq_id se
 
     kvq_section_write(io, "store data",  [&](llama_io_write_i & w) { store->state_write_data(seq, w); });
     kvq_section_write(io, "fitter data", [&](llama_io_write_i & w) { fitter->state_write_data(seq, w); });
+    if (version >= 4) {
+        kvq_section_write(io, "positions", [&](llama_io_write_i & w) {
+            const auto & map = seqs[seq].pos_rope;
+            const uint32_t n = n_pos(seq);
+            GGML_ASSERT(n <= map.size());
+            w.write(&n, sizeof(n));
+            if (n > 0) {
+                w.write(map.data(), n*sizeof(map[0]));
+            }
+        });
+    }
 }
 
 void llama_memory_hybrid_kvq::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -754,7 +815,7 @@ void llama_memory_hybrid_kvq::state_read(llama_io_read_i & io, llama_seq_id seq_
             throw std::runtime_error("not a state of the two-tier cache (saved without --kvq?)");
         }
         io.read(&version, sizeof(version));
-        if (version != KVQ_STATE_VERSION) {
+        if (version != 3 && version != KVQ_STATE_VERSION) {
             throw std::runtime_error(format("version %u of the two-tier cache state, this build reads version %u "
                     "(saved by another build of the two-tier cache; process the prompt again)", version, KVQ_STATE_VERSION));
         }
@@ -783,6 +844,28 @@ void llama_memory_hybrid_kvq::state_read(llama_io_read_i & io, llama_seq_id seq_
         }
         kvq_section_read(io, "store data",  [&]() { store->state_read_data(seq, io, n, h); });
         kvq_section_read(io, "fitter data", [&]() { fitter->state_read_data(seq, io); });
+        if (version >= 4) {
+            kvq_section_read(io, "positions", [&]() {
+                uint32_t count = 0;
+                io.read(&count, sizeof(count));
+                const uint32_t live = std::max<llama_pos>(p_max + 1, h);
+                const llama_rope_type rope_type = llama_model_rope_type(&model);
+                if (count > n_ctx_max || count != live ||
+                        (rope_type != LLAMA_ROPE_TYPE_IMROPE && rope_type != LLAMA_ROPE_TYPE_MROPE)) {
+                    throw std::runtime_error("invalid KVQ position count");
+                }
+                auto & map = seqs[seq].pos_rope;
+                map.resize(count);
+                if (count > 0) {
+                    io.read(map.data(), count*sizeof(map[0]));
+                }
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (map[i][0] < 0 || map[i][1] < 0 || map[i][2] < 0 || (i > 0 && map[i] <= map[i - 1])) {
+                        throw std::runtime_error("invalid KVQ position order");
+                    }
+                }
+            });
+        }
         seqs[seq].n_released = h;
         store->ring_loaded(seq, p_max >= 0 ? p_max + 1 : h);
 
