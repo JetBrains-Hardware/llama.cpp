@@ -61,7 +61,7 @@ $$\min_{\hat{x}} \; \mathbb{E}\big[(x - \hat{x})^\top M (x - \hat{x})\big]$$
 where the positive semi-definite weighting matrix $M \in \mathbb{R}^{D \times D}$ is chosen differently for Keys and Values:
 
 - **Keys ($K$):** $M_K = \sum_{t \in \text{chunk}} q_t q_t^\top$ — the empirical query Gram matrix accumulated on-device (`qstat`) during chunk prefill. Minimizing $(k - \hat{k})^\top M_K (k - \hat{k})$ directly minimizes the expected squared attention-logit error $\mathbb{E}[(q^\top (k - \hat{k}))^2]$.
-- **Values ($V$):** $M_V = W_o^\top \, \operatorname{diag}\!\big(\bar{g}^2\big) \, W_o$ — the output projection (`o_proj`) Gram matrix weighted by the chunk's mean squared attention gate $\bar{g} = \mathbb{E}[\sigma(\text{gate})]$ (`gstat`). Minimizing $(v - \hat{v})^\top M_V (v - \hat{v})$ directly minimizes distortion in the post-`o_proj` residual stream.
+- **Values ($V$):** $M_V = W_o^\top \, \mathrm{diag}\!\big(\bar{g}^2\big) \, W_o$ — the output projection (`o_proj`) Gram matrix weighted by the chunk's mean squared attention gate $\bar{g} = \mathbb{E}[\sigma(\text{gate})]$ (`gstat`). Minimizing $(v - \hat{v})^\top M_V (v - \hat{v})$ directly minimizes distortion in the post-`o_proj` residual stream.
 
 ### 3.2 Whitening, Reverse Water-Filling, and Bit Allocation
 
@@ -70,7 +70,7 @@ Given chunk moments $(\mu, \Sigma)$ and metric $M$ (`llama_kvq_fit_cov` / GPU `g
 1. **Cholesky + Symmetric Eigendecomposition (`llama_kvq_eigh`):** Factor $M = L L^\top$ (with ridge regularization for numerical stability) and diagonalize $L^\top \Sigma L = U \Lambda U^\top$. The resulting forward and inverse transforms
    $$F = L U, \qquad F^{-1} = U^\top L^{-1}$$
    map centered rows $y = (x - \mu) F$ into uncorrelated components that are **isotropic in metric $M$**, so Euclidean quantization error in $y$-space equals $M$-weighted error in $x$-space.
-2. **Reverse Water-Filling (`llama_kvq_alloc_bits`):** Allocate an integer bitwidth $b_c \in [0, 8]$ to each transformed coordinate $c \in \{0, \dots, D-1\}$ proportional to $\log_2(\sigma_c^2)$ subject to $\sum_c b_c = \operatorname{round}(\bar{b} \cdot D)$, with default averages **$\bar{b}_K = 2$ bits/dim** and **$\bar{b}_V = 1$ bit/dim** (**K2V1**). Low-variance coordinates automatically receive `0` bits (represented by their chunk mean $\mu$), while high-energy attention directions receive `3–5` bits.
+2. **Reverse Water-Filling (`llama_kvq_alloc_bits`):** Allocate an integer bitwidth $b_c \in [0, 8]$ to each transformed coordinate $c \in \{0, \dots, D-1\}$ proportional to $\log_2(\sigma_c^2)$ subject to $\sum_c b_c = \mathrm{round}(\bar{b} \cdot D)$, with default averages **$\bar{b}_K = 2$ bits/dim** and **$\bar{b}_V = 1$ bit/dim** (**K2V1**). Low-variance coordinates automatically receive `0` bits (represented by their chunk mean $\mu$), while high-energy attention directions receive `3–5` bits.
 3. **Uniform Mid-Rise Quantizer (`llama_kvq_fit_bits`):** Each active component $c$ ($b_c > 0$) is quantized with a Gaussian-optimal uniform mid-rise step `step[c]` scaled by $\sigma_c$, and bit-packed into dense 32-bit word arrays `kc` (`[nwk, C, G, n_pages]`) and `vc` (`[nwv (+1), C, G, n_pages]`).
 4. **Per-Token V-Gain Split & RMSNorm-V Optimization (`GGML_KVQ_NO_VGAIN`):**
    - For general models, $V$ rows are separated into a scalar per-token norm ("gain") stored in an extra word per row plus a normalized shape vector quantized at 1 bit/dim.
@@ -99,7 +99,7 @@ During decode (and speculative verification ubatches of `1..8` tokens), per-laye
 
 ### 5.1 Why `Layer N-2` Lookahead Works
 
-In residual-stream transformers, hidden states evolve gradually across adjacent layers: $h_{N-2} \approx h_N$. Consequently, projecting a "lookahead query" $q^{\text{early}}_N = W_{q,N} \cdot \operatorname{norm}(h_{N-2})$ at the input of layer $N - \text{lead}$ (default `lead = 2`) and scoring it against the VRAM-resident K2V1 codes of layer $N$ yields approximate attention weights whose **top `1,024` tokens** cover nearly all of layer $N$'s true top-64 high-attention tokens.
+In residual-stream transformers, hidden states evolve gradually across adjacent layers: $h_{N-2} \approx h_N$. Consequently, projecting a "lookahead query" $q^{\text{early}}_N = W_{q,N} \cdot \mathrm{norm}(h_{N-2})$ at the input of layer $N - \text{lead}$ (default `lead = 2`) and scoring it against the VRAM-resident K2V1 codes of layer $N$ yields approximate attention weights whose **top `1,024` tokens** cover nearly all of layer $N$'s true top-64 high-attention tokens.
 
 ### 5.2 Striped Top-K Scoring (`GGML_KVQ_SCORE_TOPK`)
 
