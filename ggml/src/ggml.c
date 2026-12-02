@@ -7039,7 +7039,8 @@ struct ggml_tensor * ggml_kvq_fit_pack(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
         struct ggml_tensor  * par,
-        struct ggml_tensor  * inv) {
+        struct ggml_tensor  * inv,
+        bool                  is_v) {
     const int64_t D = x->ne[0];
     const int64_t B = x->ne[2];
     GGML_ASSERT(ggml_kvq_fit_rows_ok(x, D, D + 1, B) && x->ne[1] == D + 1);
@@ -7055,6 +7056,7 @@ struct ggml_tensor * ggml_kvq_fit_pack(
     }
 
     ggml_set_op_params_i32(result, 0, inv ? GGML_KVQ_FIT_PACK_INV : GGML_KVQ_FIT_PACK_AUX);
+    ggml_set_op_params_i32(result, 1, is_v ? 1 : 0);
 
     result->op     = GGML_OP_KVQ_FIT;
     result->src[0] = x;

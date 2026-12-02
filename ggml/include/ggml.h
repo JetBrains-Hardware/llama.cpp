@@ -2792,14 +2792,15 @@ extern "C" {
 
     // the kernel tables of ggml_kvq_attn for each task, components in packed order (see ggml_kvq_fit_bits)
     // x:    [D, D + 1, B] f32, rows [0, D) inv[c][:], row D mu (rows [D, 2D + 1) of a table)
-    // par:  [D, 4, B] f32, the result of ggml_kvq_fit_bits (den > 0: V)
+    // par:  [D, 4, B] f32, the result of ggml_kvq_fit_bits
     // inv:  NULL: result f32 [D, 3, B] = tab_aux: [c] step*s, [D + i] mu[i], [2D + c] bits, s = max_i |inv[c][i]|/127 (0 for 0 bits)
-    //       else i8 [D, D, B], rows contiguous: written in place, round(inv[c][i]/s) at [c, i] (K) or [i, c] (V), the result is a view
+    //       else i8 [D, D, B], rows contiguous: written in place, round(inv[c][i]/s) at [c, i] (K, !is_v) or [i, c] (V, is_v), the result is a view
     GGML_API struct ggml_tensor * ggml_kvq_fit_pack(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
             struct ggml_tensor  * par,
-            struct ggml_tensor  * inv);
+            struct ggml_tensor  * inv,
+            bool                  is_v);
 
     // custom operators
 

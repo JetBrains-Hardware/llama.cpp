@@ -609,8 +609,8 @@ ggml_cgraph * llama_kvq_fitter::build_codes(const job & jb, int32_t li, int32_t 
 
         ggml_tensor * xi  = tab_view(kv, j, n_lay, KVQ_D, KVQ_D + 1, ctx);
         ggml_tensor * ti  = ggml_view_3d(ctx, tinv, KVQ_D, KVQ_D, G, tinv->nb[1], tinv->nb[2], kv*G*tinv->nb[2]);
-        ggml_build_forward_expand(gf, ggml_kvq_fit_pack(ctx, xi, p4, ti));
-        ggml_tensor * aux = ggml_kvq_fit_pack(ctx, xi, p4, nullptr);
+        ggml_build_forward_expand(gf, ggml_kvq_fit_pack(ctx, xi, p4, ti, kv != 0));
+        ggml_tensor * aux = ggml_kvq_fit_pack(ctx, xi, p4, nullptr, kv != 0);
         ggml_set_output(aux);
         ggml_format_name(aux, "kvq_fit_aux%d", kv);
         ggml_build_forward_expand(gf, aux);

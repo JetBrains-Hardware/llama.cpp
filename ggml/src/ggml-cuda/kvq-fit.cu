@@ -917,13 +917,12 @@ static __global__ void kvq_fit_bits_k(const float * sigma, const int64_t ss2, co
 
 // a block per task, a warp per packed position: the int8 inverse table (inv != nullptr) or tab_aux
 static __global__ void kvq_fit_pack_k(const float * x, const int64_t sx1, const int64_t sx2, const float * par, const int64_t sp1, const int64_t sp2,
-        int8_t * inv, const int64_t si1, const int64_t si2, float * aux, const int64_t sa1, const int64_t sa2, const int n) {
+        int8_t * inv, const int64_t si1, const int64_t si2, float * aux, const int64_t sa1, const int64_t sa2, const int n, const bool is_v) {
     extern __shared__ int pperm[]; // [n] packed position -> component
 
-    const int     b    = blockIdx.x;
-    const int     tid  = threadIdx.x;
-    const float * pb   = par + b*sp2;
-    const bool    is_v = pb[3*sp1] != 0.0f;
+    const int     b   = blockIdx.x;
+    const int     tid = threadIdx.x;
+    const float * pb  = par + b*sp2;
 
     if (tid == 0) {
         int j = 0;
@@ -989,13 +988,14 @@ void ggml_cuda_op_kvq_fit(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
         case GGML_KVQ_FIT_PACK_INV:
         case GGML_KVQ_FIT_PACK_AUX: {
-            const int  n   = (int) x->ne[0];
-            const int  B   = (int) x->ne[2];
-            const bool pin = mode == GGML_KVQ_FIT_PACK_INV;
+            const int  n    = (int) x->ne[0];
+            const int  B    = (int) x->ne[2];
+            const bool pin  = mode == GGML_KVQ_FIT_PACK_INV;
+            const bool is_v = ggml_get_op_params_i32(dst, 1) != 0;
             kvq_fit_pack_k<<<B, 256, n*sizeof(int), ctx.stream()>>>((const float *) x->data, x->nb[1]/sizeof(float), x->nb[2]/sizeof(float),
                     (const float *) par->data, par->nb[1]/sizeof(float), par->nb[2]/sizeof(float),
                     pin ? (int8_t *) dst->data : nullptr, pin ? dst->nb[1] : 0, pin ? dst->nb[2] : 0,
-                    pin ? nullptr : (float *) dst->data, pin ? 0 : dst->nb[1]/sizeof(float), pin ? 0 : dst->nb[2]/sizeof(float), n);
+                    pin ? nullptr : (float *) dst->data, pin ? 0 : dst->nb[1]/sizeof(float), pin ? 0 : dst->nb[2]/sizeof(float), n, is_v);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
