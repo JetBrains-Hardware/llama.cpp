@@ -11398,12 +11398,13 @@ struct test_kvq_fit_pack : public test_case {
     const int64_t D;
     const int64_t B;
     const bool    pack_inv; // the int8 inverse table, else tab_aux
+    const bool    is_v;
 
     std::string vars() override {
-        return VARS_TO_STR3(D, B, pack_inv);
+        return VARS_TO_STR4(D, B, pack_inv, is_v);
     }
 
-    test_kvq_fit_pack(int64_t D = 256, int64_t B = 4, bool pack_inv = true) : D(D), B(B), pack_inv(pack_inv) {}
+    test_kvq_fit_pack(int64_t D = 256, int64_t B = 4, bool pack_inv = true, bool is_v = false) : D(D), B(B), pack_inv(pack_inv), is_v(is_v) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, D + 1, B);
@@ -11417,7 +11418,7 @@ struct test_kvq_fit_pack : public test_case {
             ggml_set_name(all, "inv");
             inv = ggml_view_3d(ctx, all, D, D, B, all->nb[1], 2*all->nb[2], all->nb[2]);
         }
-        ggml_tensor * out = ggml_kvq_fit_pack(ctx, x, par, inv);
+        ggml_tensor * out = ggml_kvq_fit_pack(ctx, x, par, inv, is_v);
         ggml_set_name(out, "out");
         return out;
     }
@@ -12428,8 +12429,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_kvq_fit_bits(64, 3, 2.0f));
     for (bool pack_inv : { true, false }) {
-        test_cases.emplace_back(new test_kvq_fit_pack(256, 4, pack_inv));
-        test_cases.emplace_back(new test_kvq_fit_pack(64, 3, pack_inv));
+        for (bool is_v : { false, true }) {
+            test_cases.emplace_back(new test_kvq_fit_pack(256, 4, pack_inv, is_v));
+            test_cases.emplace_back(new test_kvq_fit_pack(64, 3, pack_inv, is_v));
+        }
     }
 
     // glu ops

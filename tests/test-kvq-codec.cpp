@@ -1,11 +1,13 @@
 // tests for the K/V transform codec in src/llama-kvq-codec.h
 
 #include "kvq-ref.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -496,11 +498,121 @@ static void test_codec() {
     }
 }
 
+static void test_fit_pack() {
+    ggml_backend_load_all();
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    GGML_ASSERT(cpu);
+
+    const int D = 64;
+    const int B = 2;
+    std::mt19937 rng(0x5A17);
+    std::uniform_real_distribution<float> uf(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> ub(0, 4);
+
+    struct pack_case {
+        const char * name;
+        bool         is_v;
+        float        den;
+    };
+    const pack_case cases[] = {
+        { "K",          false, 0.0f },
+        { "V_gain",     true,  2.0f },
+        { "V_no_vgain", true,  0.0f },
+    };
+
+    for (const pack_case & pc : cases) {
+        std::vector<float> x_data((size_t) B*(D + 1)*D, 0.0f);
+        std::vector<float> par_data((size_t) B*4*D, 0.0f);
+        std::vector<int8_t> ref_inv((size_t) B*D*D, 0);
+        std::vector<float>  ref_aux((size_t) B*3*D, 0.0f);
+
+        for (int b = 0; b < B; ++b) {
+            llama_kvq_table t;
+            t.n    = D;
+            t.is_v = pc.is_v;
+            t.inv.resize((size_t) D*D);
+            t.mu.resize(D);
+            t.step.resize(D);
+            t.bits.resize(D);
+            for (int i = 0; i < D*D; ++i) {
+                t.inv[i] = uf(rng);
+            }
+            for (int i = 0; i < D; ++i) {
+                t.mu[i]   = uf(rng);
+                const int nb = ub(rng) == 0 ? 0 : 1 + ub(rng);
+                t.bits[i] = nb;
+                t.step[i] = nb ? 0.5f + 0.5f*uf(rng) : 0.0f;
+            }
+            llama_kvq_pack_table(t, ref_inv.data() + (size_t) b*D*D, ref_aux.data() + (size_t) b*3*D);
+
+            float * xb = x_data.data() + (size_t) b*(D + 1)*D;
+            std::memcpy(xb, t.inv.data(), (size_t) D*D*sizeof(float));
+            std::memcpy(xb + (size_t) D*D, t.mu.data(), (size_t) D*sizeof(float));
+
+            float * pb = par_data.data() + (size_t) b*4*D;
+            for (int c = 0; c < D; ++c) {
+                pb[c]     = t.step[c];
+                pb[D + c] = (float) t.bits[c];
+            }
+            pb[3*D] = pc.den;
+        }
+
+        for (ggml_backend_t be : { cpu, gpu }) {
+            if (!be) {
+                continue;
+            }
+            ggml_init_params gp = { 4*1024*1024, nullptr, true };
+            ggml_context * ctx = ggml_init(gp);
+            ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, D + 1, B);
+            ggml_tensor * tpar = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 4, B);
+            ggml_tensor * tinv = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, D, D, B);
+            ggml_tensor * oinv = ggml_kvq_fit_pack(ctx, tx, tpar, tinv, pc.is_v);
+            ggml_tensor * oaux = ggml_kvq_fit_pack(ctx, tx, tpar, nullptr, pc.is_v);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, oinv);
+            ggml_build_forward_expand(gf, oaux);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            ggml_backend_tensor_set(tx,   x_data.data(),   0, ggml_nbytes(tx));
+            ggml_backend_tensor_set(tpar, par_data.data(), 0, ggml_nbytes(tpar));
+            ggml_backend_graph_compute(be, gf);
+
+            std::vector<int8_t> got_inv((size_t) B*D*D);
+            std::vector<float>  got_aux((size_t) B*3*D);
+            ggml_backend_tensor_get(tinv, got_inv.data(), 0, ggml_nbytes(tinv));
+            ggml_backend_tensor_get(oaux, got_aux.data(), 0, ggml_nbytes(oaux));
+
+            int n_inv_diff = 0;
+            for (size_t i = 0; i < ref_inv.size(); ++i) {
+                n_inv_diff += std::abs((int) got_inv[i] - (int) ref_inv[i]) > 1;
+            }
+            float max_aux_diff = 0.0f;
+            for (size_t i = 0; i < ref_aux.size(); ++i) {
+                max_aux_diff = std::max(max_aux_diff, std::fabs(got_aux[i] - ref_aux[i]));
+            }
+            printf("fit_pack %-10s %-5s: inv_diff=%d max_aux_diff=%.2e\n", pc.name, ggml_backend_name(be), n_inv_diff, max_aux_diff);
+            CHECK(n_inv_diff == 0, "fit_pack %s %s: %d inv entries differ from llama_kvq_pack_table", pc.name, ggml_backend_name(be), n_inv_diff);
+            CHECK(max_aux_diff < 1e-6f, "fit_pack %s %s: aux max diff %e", pc.name, ggml_backend_name(be), max_aux_diff);
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    if (gpu) {
+        ggml_backend_free(gpu);
+    }
+    ggml_backend_free(cpu);
+}
+
 int main() {
     test_eigh();
     test_alloc_bits();
     test_gram();
     test_codec();
+    test_fit_pack();
 
     if (n_fail) {
         fprintf(stderr, "%d checks failed\n", n_fail);

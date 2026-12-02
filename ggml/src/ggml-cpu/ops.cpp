@@ -12747,7 +12747,7 @@ void ggml_compute_forward_kvq_fit(
                 case GGML_KVQ_FIT_PACK_AUX: {
                     const float * step = row(par, b, 0);
                     const float * bits = row(par, b, 1);
-                    const bool    is_v = row(par, b, 3)[0] != 0.0f;
+                    const bool    is_v = ggml_get_op_params_i32(dst, 1) != 0;
                     kvq_fit_pack_perm(bits, n, perm);
                     for (int c = 0; c < n; c++) {
                         const int     pc  = perm[c];
