@@ -3,7 +3,7 @@
 This is the fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) that contains a preview of JetBrains implementation of
 the **two-tier KV-cache** -- our invention that enables 500K context for Inkling 2 Mini on 16 GB cards without sacrificing any quality or performance
 This fork empowers Junie Local support for Inkling 2 Mini.
-For a general overview of how all of that was achieved, please read our blog post(**TODO**)
+For a general overview of how all of that was achieved, please read our [blog post](https://blog.jetbrains.com/junie/2026/12/inkling-2-mini-junie-local/)
 
 
 ## Running with 500k context
