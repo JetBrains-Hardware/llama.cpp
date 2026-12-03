@@ -1,103 +1,100 @@
-# llama.cpp
+# llama.cpp fork: Inkling-2-Mini with 500k context on a 16 GiB GPU
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+This is the branch of the [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) fork that contains a preview of JetBrains implementation of Inkling 2 Mini with 500k context on 16 GiB discrete GPU.
+Such a huge context size is achieved via clever KV-cache offloading to RAM, which does not affect performance or quality.
+This fork empowers Junie Local support for Inkling 2 Mini.
+For a general overview of how all of that was achieved, please read our blog post(**TODO**)
 
-<div align="center">
 
-<b>LLM inference in C/C++</b>
+## Running with 500k context
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
-
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
-
-</div>
-
-## Description
-
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
-
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+Full `llama-server` command for `-c 500000` (with vision):
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+LLAMA_DSPARK_KV_CAP=8192 llama-server \
+  -m Inkling-2-Mini-UD-Q3_K_XL.gguf \
+  -md Inkling-2-Mini-DSpark-333M.gguf \
+  --spec-type draft-dspark --spec-draft-n-max 4 --spec-draft-n-ubatch 512 \
+  -ngl 99 -ngld 99 -fa on -c 500000 -b 2048 -ub 2048 -np 1 \
+  --kvq --kvq-prefill-free-codes --kvq-resident-cap 4096 \
+  -mm mmproj-F16.gguf --mmproj-vram-swap --image-max-tokens 5184 \
+  -lm none --cache-ram 2048 \
+  --port 8765 --jinja
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Model files
 
-## Documentation
+| Role | File | Size |
+|---|---|---:|
+| Target (`-m`) | [unsloth/Inkling-2-Mini-GGUF: `Inkling-2-Mini-UD-Q3_K_XL.gguf`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Inkling-2-Mini-UD-Q3_K_XL.gguf) | 13,631,779,296 B |
+| DSpark drafter (`-md`) | [Ninnix96/Inkling-2-Mini-DSpark-GGUF: `Inkling-2-Mini-DSpark-333M.gguf`](https://huggingface.co/Ninnix96/Inkling-2-Mini-DSpark-GGUF/blob/main/Inkling-2-Mini-DSpark-333M.gguf) | 333,053,536 B |
+| Vision projector (`-mm`, optional) | [unsloth/Inkling-2-Mini-GGUF: `mmproj-F16.gguf`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/mmproj-F16.gguf) | 639,348,160 B |
 
-#### Tools
+For text only, drop the `-mm mmproj-F16.gguf --mmproj-vram-swap --image-max-tokens 5184` line. Host RAM needed at 500k is about 13 GiB, so use a machine with 32 GB RAM.
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+## CLI arguments
 
-#### Development
+Fork-specific flags used in the recommended 500k command above. All other flags in the command are from mainstream llama.cpp.
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+| Flag | Value | What it does |
+|---|---|---|
+| `LLAMA_DSPARK_KV_CAP` (env) | `8192` | Caps the DSpark drafter global-layer KV to a sliding window. Required at 500k: without it the drafter KV grows at ~4.0 KiB/tok and the card does not fit. |
+| `--kvq` | n/a | Two-tier KV cache (qwen35, inkling2). Small batches attend through packed K/V codes and a resident set of q8_0 rows from pinned host memory. K and V tables are fitted per 8k chunk in the background. Forces 1 slot, q8_0 K/V, flash attention, no context shift, no cache reuse. Slot save/restore and the RAM prompt cache work. Default: off. |
+| `--kvq-prefill-free-codes` | n/a | Frees the device copy of the codes and tables while a prompt is processed. The pinned host copy holds them. Needed to fit 250k into 15.5 GiB. Refused with more than one sequence. |
+| `--kvq-resident-cap` | `4096` | Resident q8_0 rows per (attention layer, kv head). Default 0 = 8 x `--kvq-prefetch-n` (the whole request of a verify batch of 8). A larger union is cut by the max score. |
+| `--mmproj-vram-swap` | n/a | No resident projector weights. They are read from the file into a transient GPU buffer at each image encode. |
 
-## Contributing
+Other fork flags that you may want to tune (all have defaults that work with the command above):
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+- `--kvq-prefetch-n` (default: 1024) - rows per (kv head, position) prefetched to the resident set.
+- `--phase-buffers` / `--no-phase-buffers` - compute buffers per phase. A single-sequence GPU context frees the prompt compute buffers while it generates. Default: on with `--kvq` and for the DFlash drafter, off otherwise.
 
-## Acknowledgements
+## Algorithm
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+If you want to learn about the algorithm in detail, please read [the doc](docs/development/kvq-algorithm.md).
+
+## F.A.Q
+
+### Why is there no PR for `llama.cpp`?
+
+We haven't opened one yet because we prioritized getting a working version first and paid little to no attention to code quality.
+In its current state, the code is not ready to be merged upstream
+
+### Are we open to contributions?
+
+If you want to help, the most useful contribution would be to bring this optimization upstream into llama.cpp
+rather than continue developing the fork.
+We welcome any help, including someone doing exactly that for us :)
+We spent around two full weeks bringing this optimization to a working state.
+
+### Can the community use the code and ideas from this branch?
+
+Yes, absolutely. The code uses the same license as the main `llama.cpp` repository: the MIT License.
+And we believe that ideas should be used freely without limitations.
+We only ask that you don't present these ideas as your own and that you give us credit :)
+
+### Which platforms and GPUs are supported?
+
+Right now, we support only NVIDIA GPUs; we haven't tested any other GPUs or platforms. \
+This is not a fundamental limitation; there is nothing CUDA-specific about the ideas or requirements behind this optimization.
+Support for other platforms simply hasn't been implemented yet.
+
+### Is the 500K figure just marketing?
+
+Only a little. We stopped optimizing once we achieved a 500K context window (or 530K to be precise) on an RTX 5070 Ti.
+But some parts are still not optimized, so it may be possible to gain another 100K–200K tokens of context.
+
+## Authors
+
+- Author of the general idea: [Stanislav Erokhin](https://x.com/erokhins) @ JetBrains
+- Materialize the idea into reality: [Stanislav Erokhin](https://x.com/erokhins) and [Vladimir Sotnikov](https://x.com/Vvsotnikov) @ JetBrains
+
+## Acknowledgments
+
+- The original [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) model by [Thinking Machines](https://huggingface.co/thinkingmachines)
+- The [Unsloth](https://huggingface.co/unsloth) [UD-Q3_K_XL quantization](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (also the source of the vision projector)
+- The [Ninnix96](https://huggingface.co/Ninnix96) [DSpark drafter quantization](https://huggingface.co/Ninnix96/Inkling-2-Mini-DSpark-GGUF)
+- The [llama.cpp](https://github.com/ggml-org/llama.cpp) project and its very active community around it
+- Other inference engines, such as [Strata](https://github.com/Niko1221/Strata) and [project-maya](https://github.com/mw00/project-maya), which inspired ideas for several of our optimizations.
+
+Upstream: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
