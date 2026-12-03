@@ -1,7 +1,7 @@
 # llama.cpp fork: Inkling-2-Mini with 500k context on a 16 GiB GPU
 
-This is the branch of the [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) fork that contains a preview of JetBrains implementation of Inkling 2 Mini with 500k context on 16 GiB discrete GPU.
-Such a huge context size is achieved via clever KV-cache offloading to RAM, which does not affect performance or quality.
+This is the fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) that contains a preview of JetBrains implementation of
+the **two-tier KV-cache** -- our invention that enables 500K context for Inkling 2 Mini on 16 GB cards without sacrificing any quality or performance
 This fork empowers Junie Local support for Inkling 2 Mini.
 For a general overview of how all of that was achieved, please read our blog post(**TODO**)
 
@@ -11,7 +11,7 @@ For a general overview of how all of that was achieved, please read our blog pos
 Full `llama-server` command for `-c 500000` (with vision):
 
 ```sh
-LLAMA_DSPARK_KV_CAP=8192 llama-server \
+LLAMA_DSPARK_KV_CAP=8192 llama-server.exe \
   -m Inkling-2-Mini-UD-Q3_K_XL.gguf \
   -md Inkling-2-Mini-DSpark-333M.gguf \
   --spec-type draft-dspark --spec-draft-n-max 4 --spec-draft-n-ubatch 512 \
