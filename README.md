@@ -22,6 +22,34 @@ LLAMA_DSPARK_KV_CAP=8192 llama-server.exe \
   --port 8765 --jinja
 ```
 
+## Running with 150k context on a 12 GiB NVIDIA GPU
+
+With the Q3_K_XL model, move the MoE expert weights in blocks 0-5 and 20-23 to system RAM. The repeated blocks 6-17 stay on the GPU. A 512-token microbatch keeps prefill and image processing within the measured budget while KVQ and the DSpark drafter remain enabled.
+
+From PowerShell, run the CUDA build with the three GGUF files listed below in the current directory. The 160,000-token server window allows 150,000 tokens of conversation plus 10,000 tokens of headroom. For a 50,000-token conversation, change `-c 160000` to `-c 60000`.
+
+```powershell
+$env:LLAMA_DSPARK_KV_CAP = '8192'
+.\llama-server.exe --fit off -m Inkling-2-Mini-UD-Q3_K_XL.gguf `
+  --host 127.0.0.1 --port 8765 -c 160000 -np 1 -ngl all -fa on --jinja `
+  -ctk q8_0 -ctv q8_0 -b 2048 -ub 512 --load-mode none --cache-ram 2048 --reasoning off `
+  --override-tensor 'blk\.([0-5]|2[0-3])\.ffn_.*_exps=CPU' `
+  -md Inkling-2-Mini-DSpark-333M.gguf --spec-type draft-dspark --spec-draft-n-max 4 `
+  --spec-draft-ngl all --spec-draft-n-ubatch 512 --spec-draft-type-k f16 --spec-draft-type-v f16 `
+  --kvq --kvq-prefill-free-codes --kvq-resident-cap 4096 `
+  --mmproj mmproj-F16.gguf --mmproj-vram-swap --image-max-tokens 5184
+```
+
+We tested on a 24 GiB RTX 3090 under Windows with driver 591.86, a Ryzen 9 9950X and 64 GiB of system RAM. A separate CUDA allocation held 12,288 MiB throughout each run to simulate the smaller card. The long runs also held an extra 512 MiB for background load. The peak below subtracts only the first 12,288 MiB from total board usage, so it includes the desktop and the extra load. Free VRAM was sampled independently with `nvidia-smi` every 250 ms.
+
+| Prompt tokens | Peak on a 12 GiB budget | Minimum free VRAM |
+|---|---:|---:|
+| 50,050 | 10,673 MiB | 1,362 MiB |
+| 150,051 then 150,000 in the same process, both uncached | 11,175 MiB | 860 MiB |
+| 158,051 | 11,259 MiB | 776 MiB |
+
+At 158,051 input tokens the model retrieved the expected text and KVQ compressed 157,027 rows into 20 chunks. The same run also passed a code question, a tool call and a 1200 x 1200 image check. Validation on a physical 12 GiB RTX 4070 Ti is pending.
+
 ## Model files
 
 | Role | File | Size |
