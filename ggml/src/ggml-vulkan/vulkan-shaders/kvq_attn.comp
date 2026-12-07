@@ -1,0 +1,230 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+
+// A stream is dispatched independently. All tensor view offsets and strides are in bytes.
+struct View { uint offset, s1, s2, s3; };
+layout(push_constant) uniform Params {
+    uint d, heads, groups, queries;
+    uint coarse, tail, cap, chunk_rows;
+    uint arg0, arg1; float scale; uint flags;
+    View q, data, table, index, mask;
+} p;
+
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Query { float q[]; };
+#if defined(PRECISE_K) || defined(PRECISE_V)
+layout(binding = 1) readonly buffer Data { uint16_t data16[]; };
+#else
+layout(binding = 1) readonly buffer Data { uint data[]; };
+#endif
+layout(binding = 2) readonly buffer Tables { uint tab[]; };
+layout(binding = 3) readonly buffer Indices { int idx[]; };
+layout(binding = 4) readonly buffer Mask { uint16_t mask16[]; };
+layout(binding = 5) buffer Work { float work[]; };
+layout(binding = 6) buffer Output { uint dst[]; };
+
+const uint MASKED=1, TAIL_MASK=2, RESIDENT=4, LSE=8, NO_GAIN=16, TOPK=32;
+const float NEG_INF = -1.0 / 0.0;
+shared float sums[64];
+shared float projected[256];
+shared uint bits[256], offsets[256];
+
+uint nrows() { return p.coarse + p.tail + p.cap; }
+uint chunks() { return (p.coarse+p.chunk_rows-1)/p.chunk_rows; }
+uint component_vec(uint hp, uint slice) {
+    return p.heads*p.queries*nrows() + (hp*(chunks()+2)+slice)*p.d;
+}
+float reduce_sum(float value) {
+    uint lane = gl_LocalInvocationID.x;
+    sums[lane] = value; barrier();
+    for (uint n=32; n>0; n/=2) {
+        if (lane<n) { sums[lane] += sums[lane+n]; }
+        barrier();
+    }
+    float result = sums[0]; barrier(); return result;
+}
+float reduce_max(float value) {
+    uint lane = gl_LocalInvocationID.x;
+    sums[lane] = value; barrier();
+    for (uint n=32; n>0; n/=2) {
+        if (lane<n) { sums[lane] = max(sums[lane], sums[lane+n]); }
+        barrier();
+    }
+    float result = sums[0]; barrier(); return result;
+}
+float mask_at(uint row, uint l) {
+    if ((p.flags & MASKED)==0) { return 0.0; }
+    if ((p.flags & TAIL_MASK)!=0) {
+        if (row<p.coarse) { return 0.0; }
+        row -= p.coarse;
+    }
+    return unpackHalf2x16(uint(mask16[(p.mask.offset + l*p.mask.s1)/2 + row])).x;
+}
+#if defined(PRECISE_K) || defined(PRECISE_V)
+float q8(uint row_byte, uint c) {
+    uint block = row_byte + (c/32)*34;
+    uint byte_pos = block + 2 + c%32;
+    int quant = bitfieldExtract(int(data16[byte_pos/2]), int(byte_pos%2)*8, 8);
+    return float(quant)*unpackHalf2x16(uint(data16[block/2])).x;
+}
+#endif
+int inverse(uint byte_pos) {
+    return bitfieldExtract(int(tab[byte_pos/4]), int(byte_pos%4)*8, 8);
+}
+float aux(uint table_byte, uint row, uint dim) {
+    return uintBitsToFloat(tab[(table_byte+p.d*p.d)/4 + row*p.d + dim]);
+}
+void load_bits(uint table_byte) {
+    uint lane = gl_LocalInvocationID.x;
+    for (uint c=lane; c<p.d; c+=64) { bits[c] = uint(aux(table_byte, 2, c)); }
+    barrier();
+    if (lane==0) {
+        uint offset=0;
+        for (uint c=0;c<p.d;++c) { offsets[c]=offset; offset+=bits[c]; }
+    }
+    barrier();
+}
+#if defined(COARSE_K) || defined(COARSE_V)
+float code(uint row_word, uint c) {
+    uint n = bits[c];
+    if (n == 0) { return 0.0; }
+    uint off = offsets[c], shift = off%32;
+    uint word = data[row_word+off/32] >> shift;
+    if (shift+n>32) { word |= data[row_word+off/32+1] << (32-shift); }
+    return float(int(word & ((1u<<n)-1)) - (1<<(n-1))) + 0.5;
+}
+#endif
+void main() {
+    uint lane = gl_LocalInvocationID.x, group_x=gl_WorkGroupID.x;
+    uint hp=gl_WorkGroupID.y, h=hp%p.heads, l=hp/p.heads;
+    uint g=h/(p.heads/p.groups), w0=hp*nrows();
+    uint q0=(p.q.offset+h*p.q.s1+l*p.q.s2)/4;
+
+#if defined(COARSE_K) || defined(COARSE_V)
+    uint tiles=(p.chunk_rows+127)/128;
+#ifdef COARSE_K
+    uint chunk=group_x/tiles, first=(group_x%tiles)*128;
+    if (chunk*p.chunk_rows+first>=p.coarse) { return; }
+#else
+    uint chunk=group_x;
+#endif
+    uint page=uint(idx[p.index.offset/4+chunk]);
+    uint base=p.table.offset + page*p.table.s2 + (g*2)*p.table.s1;
+#ifdef COARSE_V
+    base+=p.table.s1;
+#endif
+    uint pos0=chunk*p.chunk_rows, count=min(p.chunk_rows,p.coarse-pos0);
+    uint data0=p.data.offset+page*p.data.s3+g*p.data.s2;
+    load_bits(base);
+#ifdef COARSE_K
+    float mu_part=0;
+    for (uint c=lane;c<p.d;c+=64) {
+        mu_part += q[q0+c]*aux(base,1,c);
+        float dotp=0;
+        if (bits[c]>0) {
+            for (uint i=0;i<p.d;++i) { dotp += float(inverse(base+i*p.d+c))*q[q0+i]; }
+        }
+        projected[c] = dotp*aux(base,0,c);
+    }
+    float mu=reduce_sum(mu_part);
+    for (uint r=first+lane;r<min(count,first+128);r+=64) {
+        uint row=(data0+r*p.data.s1)/4;
+        float dotp=mu;
+        for (uint c=0;c<p.d;++c) { dotp += code(row,c)*projected[c]; }
+        work[w0+pos0+r]=dotp*p.scale+mask_at(pos0+r,l);
+    }
+#else
+    float weight_part=0;
+    for (uint r=lane;r<count;r+=64) { weight_part+=work[w0+pos0+r]; }
+    float mass=reduce_sum(weight_part);
+    for (uint c=lane;c<p.d;c+=64) {
+        float sum=0;
+        if (bits[c]>0) {
+            for (uint r=0;r<count;++r) {
+                float weight = work[w0+pos0+r];
+                if (weight == 0.0) { continue; }
+                uint row=(data0+r*p.data.s1)/4;
+                float gain=(p.flags & NO_GAIN)!=0 ? 1.0 : unpackHalf2x16(data[row+p.arg0-1]).x;
+                sum += weight*gain*code(row,c);
+            }
+        }
+        projected[c]=sum*aux(base,0,c);
+    }
+    barrier();
+    for (uint i=lane;i<p.d;i+=64) {
+        float value=mass*aux(base,1,i);
+        for (uint c=0;c<p.d;++c) { value+=projected[c]*float(inverse(base+c*p.d+i)); }
+        work[component_vec(hp,chunk)+i]=value;
+    }
+#endif
+
+#elif defined(PRECISE_K)
+    bool res=(p.flags & RESIDENT)!=0;
+    // A group computes the dot products of 64 rows with one query head.
+    for (uint c=lane;c<p.d;c+=64) { projected[c]=q[q0+c]; }
+    barrier();
+    uint r=group_x*64+lane;
+    if (r >= (res ? p.cap : p.tail)) { return; }
+    uint location=p.coarse + (res?p.tail:0) + r;
+    int logical=res ? idx[(p.index.offset+g*p.index.s1)/4 + r] : int(p.coarse+r);
+    if (logical<0 || (res && uint(logical)>=p.coarse)) {
+        work[w0+location]=NEG_INF; return;
+    }
+    uint row=p.data.offset + g*p.data.s2 + r*p.data.s1;
+    float dotp=0;
+    for (uint i=0;i<p.d;++i) { dotp+=projected[i]*q8(row,i); }
+    work[w0+location]=dotp*p.scale+mask_at(uint(logical),l);
+    if (res) { work[w0+uint(logical)]=NEG_INF; }
+
+#elif defined(NORMALIZE)
+    float mx=NEG_INF;
+    for (uint r=lane;r<nrows();r+=64) { mx=max(mx,work[w0+r]); }
+    mx=reduce_max(mx);
+    float sum=0;
+    for (uint r=lane;r<nrows();r+=64) {
+        float weight=mx>NEG_INF ? exp(work[w0+r]-mx) : 0.0;
+        work[w0+r]=weight; sum+=weight;
+    }
+    sum=reduce_sum(sum);
+    for (uint r=lane;r<nrows();r+=64) { work[w0+r]=sum>0 ? work[w0+r]/sum : 0; }
+    if (lane==0 && (p.flags & LSE)!=0) {
+        dst[p.arg0 + p.d*p.heads*p.queries + hp]=floatBitsToUint(sum>0 ? mx+log(sum) : NEG_INF);
+    }
+
+#elif defined(PRECISE_V)
+    bool res=(p.flags & RESIDENT)!=0;
+    uint slice=chunks()+(res?1:0);
+    uint count=res ? p.cap : p.tail;
+    uint start=w0+p.coarse+(res?p.tail:0);
+    for (uint i=lane;i<p.d;i+=64) {
+        float value=0;
+        for (uint r=0;r<count;++r) {
+            float weight=work[start+r];
+            if (weight!=0) { value+=weight*q8(p.data.offset + g*p.data.s2 + r*p.data.s1, i); }
+        }
+        work[component_vec(hp,slice)+i]=value;
+    }
+
+#elif defined(COMPOSE)
+    for (uint i=lane;i<p.d;i+=64) {
+        float value=0;
+        for (uint t=0;t<chunks();++t) { value+=work[component_vec(hp,t)+i]; }
+        if (p.tail!=0) { value+=work[component_vec(hp,chunks())+i]; }
+        if (p.cap!=0) { value+=work[component_vec(hp,chunks()+1)+i]; }
+        dst[p.arg0+hp*p.d+i]=floatBitsToUint(value);
+    }
+
+#elif defined(SCORE)
+    uint row=group_x*64+lane;
+    if (row>=p.arg1) { return; }
+    // Here hp denotes a (query position, kv head) pair.
+    uint rep=p.heads/p.groups;
+    float score=0.0;
+    if (row<p.coarse) {
+        for (uint j=0;j<rep;++j) { score+=work[(hp*rep+j)*nrows()+row]; }
+    }
+    if ((p.flags & TOPK)!=0) { work[p.heads*p.queries*nrows()+hp*p.arg1+row]=score; }
+    else { dst[p.arg0+hp*p.arg1+row]=floatBitsToUint(score); }
+
+#endif
+}

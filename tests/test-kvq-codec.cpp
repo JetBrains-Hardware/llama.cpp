@@ -1,6 +1,7 @@
 // tests for the K/V transform codec in src/llama-kvq-codec.h
 
 #include "kvq-ref.h"
+#include "../src/llama-kvq-fit.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
@@ -498,12 +499,7 @@ static void test_codec() {
     }
 }
 
-static void test_fit_pack() {
-    ggml_backend_load_all();
-    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-    GGML_ASSERT(cpu);
-
+static void test_fit_pack(ggml_backend_t cpu, ggml_backend_t target, bool explicit_device) {
     const int D = 64;
     const int B = 2;
     std::mt19937 rng(0x5A17);
@@ -558,7 +554,7 @@ static void test_fit_pack() {
             pb[3*D] = pc.den;
         }
 
-        for (ggml_backend_t be : { cpu, gpu }) {
+        for (ggml_backend_t be : { cpu, target }) {
             if (!be) {
                 continue;
             }
@@ -570,6 +566,12 @@ static void test_fit_pack() {
             ggml_tensor * oinv = ggml_kvq_fit_pack(ctx, tx, tpar, tinv, pc.is_v);
             ggml_tensor * oaux = ggml_kvq_fit_pack(ctx, tx, tpar, nullptr, pc.is_v);
 
+            if (!ggml_backend_supports_op(be, oinv) || !ggml_backend_supports_op(be, oaux)) {
+                printf("fit_pack %-10s %-5s: unsupported\n", pc.name, ggml_backend_name(be));
+                CHECK(be != cpu && !explicit_device, "%s lacks KVQ pack support", ggml_backend_name(be));
+                ggml_free(ctx);
+                continue;
+            }
             ggml_cgraph * gf = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, oinv);
             ggml_build_forward_expand(gf, oaux);
@@ -577,7 +579,12 @@ static void test_fit_pack() {
             ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
             ggml_backend_tensor_set(tx,   x_data.data(),   0, ggml_nbytes(tx));
             ggml_backend_tensor_set(tpar, par_data.data(), 0, ggml_nbytes(tpar));
-            ggml_backend_graph_compute(be, gf);
+            if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+                CHECK(false, "fit_pack %s %s: graph execution failed", pc.name, ggml_backend_name(be));
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                continue;
+            }
 
             std::vector<int8_t> got_inv((size_t) B*D*D);
             std::vector<float>  got_aux((size_t) B*3*D);
@@ -600,19 +607,89 @@ static void test_fit_pack() {
             ggml_free(ctx);
         }
     }
-
-    if (gpu) {
-        ggml_backend_free(gpu);
-    }
-    ggml_backend_free(cpu);
 }
 
-int main() {
+// TABLE updates a slice in place; BITS reads two non-contiguous views of that slice.
+static void test_host_fit(ggml_backend_t cpu, ggml_backend_t device) {
+    constexpr int D = 16, B = 3, rows = 2*D + 3, pitch = rows + 4;
+    std::vector<float> initial(D*pitch*B, -42.0f);
+    for (int b = 0; b < B; ++b) {
+        float * t = initial.data() + b*D*pitch + D;
+        std::fill(t, t + D*rows, 0.0f);
+        for (int i = 0; i < D; ++i) {
+            t[i*D + i] = float(70 + b + i);
+            t[D*D + i*D + i] = float(1 + b);
+            t[2*D*D + i] = 0.25f*i;
+        }
+    }
+    auto run = [&](ggml_backend_t be, bool staged) {
+        ggml_init_params ip = { 12*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(16, false), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        ggml_tensor * base = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, D, pitch, B);
+        ggml_tensor * t = ggml_view_3d(ctx.get(), base, D, rows, B, base->nb[1], base->nb[2], base->nb[1]);
+        ggml_tensor * table = ggml_kvq_fit_table(ctx.get(), t, nullptr, 64, 1);
+        ggml_tensor * sigma = ggml_view_3d(ctx.get(), t, D, 1, B, t->nb[1], t->nb[2], (2*D + 1)*t->nb[1]);
+        ggml_tensor * par = ggml_view_3d(ctx.get(), t, D, 4, B, t->nb[1], t->nb[2], (2*D - 1)*t->nb[1]);
+        ggml_tensor * bits = ggml_kvq_fit_bits(ctx.get(), sigma, par, 2.5f);
+        ggml_cgraph * tables = ggml_new_graph_custom(ctx.get(), 16, false);
+        ggml_cgraph * alloc = ggml_new_graph_custom(ctx.get(), 16, false);
+        ggml_build_forward_expand(tables, table);
+        ggml_build_forward_expand(alloc, bits);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+        GGML_ASSERT(buffer);
+        ggml_backend_tensor_set(base, initial.data(), 0, ggml_nbytes(base));
+        bool ok = staged ? llama_kvq_fit_on_host(cpu, table) && llama_kvq_fit_on_host(cpu, bits)
+                         : ggml_backend_graph_compute(cpu, tables) == GGML_STATUS_SUCCESS &&
+                           ggml_backend_graph_compute(cpu, alloc) == GGML_STATUS_SUCCESS;
+        CHECK(ok, "host fit on %s failed", ggml_backend_name(be));
+        std::vector<float> out(initial.size() + ggml_nelements(bits));
+        ggml_backend_tensor_get(base, out.data(), 0, ggml_nbytes(base));
+        ggml_backend_tensor_get(bits, out.data() + initial.size(), 0, ggml_nbytes(bits));
+        return out;
+    };
+    const auto expected = run(cpu, false);
+    const auto got = run(device, true);
+    CHECK(got == expected, "host TABLE/BITS and padding on %s differ from CPU", ggml_backend_name(device));
+    for (int b = 0; b < B; ++b) {
+        const size_t first = b*D*pitch;
+        CHECK(got[first] == -42.0f && got[first + (rows + 1)*D] == -42.0f, "host TABLE overwrote padding");
+        const float * status = got.data() + first + (1 + 2*D + 2)*D;
+        CHECK(status[1] == 0 && status[2] > 0.0f, "host TABLE did not fit a valid transform");
+    }
+    printf("host TABLE/BITS with strided heads on %s checked against CPU\n", ggml_backend_name(device));
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 1 && (argc != 3 || strcmp(argv[1], "--device") != 0)) {
+        fprintf(stderr, "Usage: %s [--device NAME]\n", argv[0]);
+        return 2;
+    }
+    ggml_backend_load_all();
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    GGML_ASSERT(cpu);
+    const bool explicit_device = argc == 3;
+    const bool cpu_only = explicit_device && strcmp(argv[2], ggml_backend_name(cpu)) == 0;
+    ggml_backend_t target = nullptr;
+    if (!explicit_device) {
+        target = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    } else if (!cpu_only) {
+        target = ggml_backend_init_by_name(argv[2], nullptr);
+    }
+    if (explicit_device && !cpu_only && !target) {
+        fprintf(stderr, "Device %s unavailable\n", argv[2]);
+        ggml_backend_free(cpu);
+        return 2;
+    }
     test_eigh();
     test_alloc_bits();
     test_gram();
     test_codec();
-    test_fit_pack();
+    test_fit_pack(cpu, target, explicit_device);
+    test_host_fit(cpu, target ? target : cpu);
+    if (target) {
+        ggml_backend_free(target);
+    }
+    ggml_backend_free(cpu);
 
     if (n_fail) {
         fprintf(stderr, "%d checks failed\n", n_fail);

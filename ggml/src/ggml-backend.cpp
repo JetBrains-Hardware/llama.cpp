@@ -817,6 +817,12 @@ enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct
     return backend->iface.graph_compute(backend, cgraph);
 }
 
+enum ggml_status ggml_backend_graph_compute_range_async(ggml_backend_t backend, struct ggml_cgraph * cgraph, int first, int end) {
+    GGML_ASSERT(first >= 0 && first < end && end <= cgraph->n_nodes);
+    ggml_cgraph view = ggml_graph_view(cgraph, first, end);
+    return ggml_backend_graph_compute_async(backend, &view);
+}
+
 bool ggml_backend_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {
     GGML_ASSERT(backend);
     return ggml_backend_dev_supports_op(backend->device, op);

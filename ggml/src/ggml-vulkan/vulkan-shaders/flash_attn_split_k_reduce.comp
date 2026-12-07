@@ -17,6 +17,7 @@ layout (push_constant) uniform parameter {
     uint ne3;
     uint k_num;
     uint sinks;
+    uint lse;
 } p;
 
 shared float tmpsh[BLOCK_SIZE];
@@ -35,11 +36,14 @@ void main() {
     uint m_offset = D * p.ne1 * p.ne2 * p.ne3 * k_num + p.ne1 * 2 * (0/*split_k_index*/ + p.k_num * (i2 + p.ne2 * i3)) + p.ne1 + n;
     uint lm_stride = p.ne1 * 2;
 
-    // Compute the max m value for the row
-    float m_max = -1.0/0.0;
+    // Empty partitions have no mass. A finite sink contributes one virtual logit.
+    const float neg_inf = -1.0/0.0;
+    float sink = p.sinks != 0 ? data_s[n] : neg_inf;
+    float m_max = sink;
     for (uint k = 0; k + tid < k_num; k += BLOCK_SIZE) {
-        float m = data_a[m_offset + (k + tid) * lm_stride];
-        m_max = max(m_max, m);
+        if (data_a[l_offset + (k + tid) * lm_stride] > 0.0) {
+            m_max = max(m_max, data_a[m_offset + (k + tid) * lm_stride]);
+        }
     }
 
     // reduce across the workgroup
@@ -61,7 +65,9 @@ void main() {
     for (uint k = 0; k + tid < k_num; k += BLOCK_SIZE) {
         float l = data_a[l_offset + (k + tid) * lm_stride];
         float m = data_a[m_offset + (k + tid) * lm_stride];
-        L += exp(m - m_max) * l;
+        if (l > 0.0) {
+            L += exp(m - m_max) * l;
+        }
     }
 
     // reduce across the workgroup
@@ -76,20 +82,12 @@ void main() {
     }
     L = tmpsh[0];
 
-    float sink;
-    if (p.sinks != 0) {
-        sink = data_s[n];
+    if (sink > neg_inf) {
+        L += exp(sink - m_max);
+    }
 
-        float ms = 1.0f;
-        float vs = 1.0f;
-
-        if (sink > m_max) {
-            ms = exp(m_max - sink);
-        } else {
-            vs = exp(sink - m_max);
-        }
-
-        L = L*ms + vs;
+    if (p.lse != 0 && tid == 0 && gl_WorkGroupID.y == 0) {
+        data_d[D * p.ne1 * p.ne2 + i2 * p.ne1 + n] = L > 0.0 ? m_max + log(L) : neg_inf;
     }
 
     L = (L == 0.0) ? 0.0 : 1.0 / L;
@@ -101,14 +99,9 @@ void main() {
         float O = 0.0;
         [[unroll]] for (uint k = 0; k < k_num; ++k) {
             uint o_offset = D * p.ne1 * (k + p.k_num * (i2 + p.ne2 * i3)) + D * n + d;
-            float m = data_a[m_offset + k * lm_stride];
-            O += exp(m - m_max) * data_a[o_offset];
-        }
-        if (p.sinks != 0) {
-            if (sink > m_max) {
-                float ms = 1.0f;
-                ms = exp(m_max - sink);
-                O *= ms;
+            if (data_a[l_offset + k * lm_stride] > 0.0) {
+                float m = data_a[m_offset + k * lm_stride];
+                O += exp(m - m_max) * data_a[o_offset];
             }
         }
         O *= L;

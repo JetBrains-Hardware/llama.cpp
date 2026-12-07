@@ -78,6 +78,7 @@ layout (push_constant) uniform parameter {
     uint32_t k_num;
 } p;
 
+#define WRITE_PARTIALS (p.k_num > 1 || (p.mask_n_head_log2 & (1u << 25)) != 0)
 #define SINK_ENABLE_BIT (1<<24)
 #define N_LOG2_MASK 0xFFFF
 
@@ -164,7 +165,7 @@ void init_indices()
     N = p.N;
     KV = p.KV;
 
-    if (p.k_num > 1) {
+    if (WRITE_PARTIALS) {
         if (p.gqa_ratio > 1) {
             i = 0;
             // batch and split_k share gl_WorkGroupID.x

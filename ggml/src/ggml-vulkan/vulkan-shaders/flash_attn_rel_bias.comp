@@ -1,0 +1,107 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x=64) in;
+layout(binding=0) readonly buffer Query { float q[]; };
+layout(binding=1) readonly buffer Key { uint16_t k[]; };
+layout(binding=2) readonly buffer Value { uint16_t v[]; };
+layout(binding=3) readonly buffer Mask { uint16_t m[]; };
+layout(binding=4) readonly buffer Sinks { float sinks[]; };
+layout(binding=5) readonly buffer Table { float table[]; };
+layout(binding=6) readonly buffer Kpos { int kp[]; };
+layout(binding=7) readonly buffer Qpos { int qp[]; };
+layout(binding=8) writeonly buffer Out { float outv[]; };
+layout(push_constant) uniform Params {
+    uint d, kv, nq, heads, groups, extent, window, flags;
+    uint q0, qs1, qs2, k0, ks1, ks2, v0, vs1, vs2;
+    uint m0, ms1, sinks0, t0, kp0, qp0, out0;
+    float scale, softcap;
+} p;
+const float NEG_INF=-1.0/0.0;
+shared float query[256], logit[64], reduction[64];
+
+float cache_value(bool key, uint row, uint component, bool quantized) {
+    if (quantized) {
+        uint block = row + (component/32)*34;
+        uint pos = block + 2 + component%32;
+        uint header = key ? uint(k[block/2]) : uint(v[block/2]);
+        uint values = key ? uint(k[pos/2]) : uint(v[pos/2]);
+        float scale = unpackHalf2x16(header).x;
+        int quant = bitfieldExtract(int(values), int(pos%2)*8, 8);
+        return scale*float(quant);
+    }
+    uint pos = row + 2*component;
+    uint packed = key ? uint(k[pos/2]) : uint(v[pos/2]);
+    return unpackHalf2x16(packed).x;
+}
+
+void main() {
+    uint lane=gl_LocalInvocationID.x, h=gl_WorkGroupID.x, l=gl_WorkGroupID.y, g=h/(p.heads/p.groups);
+    bool has_positions=(p.flags&32)!=0;
+    int qpos=has_positions ? qp[p.qp0+l] : 0;
+    uint table_base=p.t0+(l*p.heads+h)*(p.extent+1);
+    uint qb=(p.q0+h*p.qs2+l*p.qs1)/4;
+    float acc[4]=float[4](0,0,0,0);
+    for (uint i=lane;i<p.d;i+=64) { query[i]=q[qb+i]; }
+    barrier();
+    bool has_sink=(p.flags&2)!=0;
+    float mx=has_sink ? sinks[p.sinks0+h] : NEG_INF;
+    float z=has_sink ? 1.0 : 0.0;
+    for (uint start=0;start<p.kv;start+=64) {
+        uint r=start+lane;
+        float s=NEG_INF;
+        if (r<p.kv) {
+            int kpos=has_positions ? kp[p.kp0+r] : 0;
+            bool past=kpos<=qpos;
+            uint dist=uint(qpos)-uint(kpos);
+            if (p.window==0 || (past && dist<p.window)) {
+                float add_mask=(p.flags&1)!=0 ? unpackHalf2x16(uint(m[(p.m0+l*p.ms1)/2+r])).x : 0;
+                if (add_mask>NEG_INF) {
+                    float dotp=0;
+                    uint kb=p.k0+g*p.ks2+r*p.ks1;
+                    for (uint i=0;i<p.d;++i) {
+                        dotp += query[i]*cache_value(true, kb, i, (p.flags & 8) != 0);
+                    }
+                    s=dotp*p.scale;
+                    if (p.softcap!=0) { s=p.softcap*tanh(s/p.softcap); }
+                    if (has_positions) { s+=table[table_base+(past?min(dist,p.extent):p.extent)]; }
+                    s+=add_mask;
+                }
+            }
+        }
+        logit[lane]=s;
+        reduction[lane]=s; barrier();
+        for (uint n=32;n>0;n/=2) {
+            if (lane<n) { reduction[lane]=max(reduction[lane],reduction[lane+n]); }
+            barrier();
+        }
+        float next=max(mx,reduction[0]);
+        float w = next>NEG_INF ? exp(s-next) : 0;
+        float previous=mx>NEG_INF ? exp(mx-next) : 0;
+        barrier();
+        logit[lane]=w; reduction[lane]=w; barrier();
+        for (uint n=32;n>0;n/=2) {
+            if (lane<n) { reduction[lane]+=reduction[lane+n]; }
+            barrier();
+        }
+        float tile_sum = reduction[0];
+        z=z*previous+tile_sum;
+        mx=next;
+        // Fully masked tiles make no contribution to the weighted values.
+        if (tile_sum == 0.0) { barrier(); continue; }
+        for (uint i=lane;i<p.d;i+=64) {
+            float sum=previous*acc[i/64];
+            for (uint j=0;j<min(64u,p.kv-start);++j) {
+                if (logit[j]!=0) {
+                    uint row = p.v0 + g*p.vs2 + (start+j)*p.vs1;
+                    sum += logit[j]*cache_value(false, row, i, (p.flags & 16) != 0);
+                }
+            }
+            acc[i/64]=sum;
+        }
+        barrier();
+    }
+    uint hp=l*p.heads+h;
+    for (uint i=lane;i<p.d;i+=64) { outv[p.out0+p.d*hp+i]=z>0 ? acc[i/64]/z : 0; }
+    if (lane==0 && (p.flags&4)!=0) { outv[p.out0+p.d*p.heads*p.nq+hp]=z>0 ? mx+log(z) : NEG_INF; }
+}

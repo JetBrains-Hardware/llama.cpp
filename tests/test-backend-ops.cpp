@@ -11132,10 +11132,10 @@ struct test_kvq_fit : public test_case {
     const int64_t B;    // tasks
     const int64_t nw;   // CODE: words of a packed row (with the gain word for V)
     const bool    is_v; // CODE, GAIN: V (gain split)
-    const int64_t D = 256;
+    const int64_t D;
 
     std::string vars() override {
-        return VARS_TO_STR5(mode, n, B, nw, is_v);
+        return VARS_TO_STR6(mode, n, B, nw, is_v, D);
     }
 
     // COV, ROT: f32 sums in another order; the other modes give the same values
@@ -11143,11 +11143,18 @@ struct test_kvq_fit : public test_case {
         return 1e-9;
     }
 
-    test_kvq_fit(int mode = GGML_KVQ_FIT_MEAN, int64_t n = 300, int64_t B = 4, int64_t nw = 16, bool is_v = false)
-        : mode(mode), n(n), B(B), nw(nw), is_v(is_v) {}
+    test_kvq_fit(int mode = GGML_KVQ_FIT_MEAN, int64_t n = 300, int64_t B = 4, int64_t nw = 16, bool is_v = false, int64_t D = 256)
+        : mode(mode), n(n), B(B), nw(nw), is_v(is_v), D(D) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n, B);
+        ggml_tensor * x;
+        if (D == 256) {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n, B);
+        } else {
+            // Unaligned first row and a gap between heads, with partial workgroup tiles.
+            ggml_tensor * storage = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n + 2, B);
+            x = ggml_view_3d(ctx, storage, D, n, B, storage->nb[1], storage->nb[2], storage->nb[1]);
+        }
         ggml_set_name(x, "x");
 
         // the fitter's layout: fwd, mu, step, bits, offsets, den per task
@@ -12413,6 +12420,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int mode : {(int) GGML_KVQ_FIT_MEAN, (int) GGML_KVQ_FIT_COV, (int) GGML_KVQ_FIT_ROT}) {
         test_cases.emplace_back(new test_kvq_fit(mode, 300, 4));
         test_cases.emplace_back(new test_kvq_fit(mode, 8192, 4));
+    }
+    for (int mode : {(int) GGML_KVQ_FIT_COV, (int) GGML_KVQ_FIT_ROT}) {
+        test_cases.emplace_back(new test_kvq_fit(mode, 29, 3, 2, false, 17));
     }
     for (bool is_v : {false, true}) {
         test_cases.emplace_back(new test_kvq_fit(GGML_KVQ_FIT_CODE, 300, 4, is_v ? 9 : 16, is_v));

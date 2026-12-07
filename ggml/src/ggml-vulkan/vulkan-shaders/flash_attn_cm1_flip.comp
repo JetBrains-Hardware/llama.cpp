@@ -402,7 +402,7 @@ void main() {
 
     float oscale = 1.0;
     uint32_t o_row_offset;
-    if (p.k_num > 1) {
+    if (WRITE_PARTIALS) {
         o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
         if (myrow < N && lc == 0) {
             const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3));

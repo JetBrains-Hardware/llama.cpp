@@ -253,6 +253,48 @@ struct vk_op_dsv4_hc_post_push_constants {
     float    gate_scale_out;
 };
 
+struct vk_op_kvq_fit_pack_push_constants {
+    uint32_t d, is_v, x_batch, par_batch, out_batch;
+    uint32_t x_offset, par_offset, out_offset;
+};
+
+struct vk_op_kvq_fit_rows_push_constants {
+    uint32_t d, rows, width, mode;
+    uint32_t x_offset, par_offset, out_offset;
+    uint32_t x_row, x_batch, par_row, par_batch, out_row, out_batch;
+};
+
+struct vk_op_flash_attn_rel_bias_push_constants {
+    uint32_t d, kv, nq, heads, groups, extent, window, flags;
+    uint32_t q0, qs1, qs2, k0, ks1, ks2, v0, vs1, vs2;
+    uint32_t m0, ms1, sinks0, t0, kp0, qp0, out0;
+    float scale, softcap;
+};
+
+struct vk_kvq_view {
+    uint32_t offset, s1, s2, s3;
+};
+
+struct vk_op_kvq_attn_push_constants {
+    uint32_t d, heads, groups, queries, coarse, tail, cap, chunk_rows;
+    uint32_t arg0, arg1;
+    float scale;
+    uint32_t flags;
+    vk_kvq_view q, data, table, index, mask;
+};
+
+static_assert(sizeof(vk_op_kvq_attn_push_constants) == 128, "KVQ push constants must fit the Vulkan minimum");
+
+struct vk_op_kvq_topk_push_constants {
+    uint32_t scores_offset, score_stride, valid, sink, top, ids_offset, values_offset;
+};
+
+struct vk_op_kvq_fit_mat_push_constants {
+    uint32_t d, rows, inner, cov;
+    uint32_t a_batch, x_batch, y_batch;
+    uint32_t a_offset, x_offset, y_offset;
+};
+
 struct vk_op_top_k_mask_push_constants {
     uint32_t n_kv;
     uint32_t n_top;
@@ -965,6 +1007,7 @@ struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t ne3;
     uint32_t k_num;
     uint32_t sinks;
+    uint32_t lse;
 };
 
 struct vk_op_flash_attn_mask_opt_push_constants {

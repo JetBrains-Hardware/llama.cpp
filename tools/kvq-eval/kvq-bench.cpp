@@ -29,6 +29,8 @@
 //
 
 // bit allocations per kv head from a synthetic fit
+static constexpr int D = default_head_dim;
+
 static void bench_bits(int G, float avg_v, std::vector<std::vector<uint8_t>> & bk, std::vector<std::vector<uint8_t>> & bv) {
     bk.assign(G, {});
     bv.assign(G, {});
@@ -94,7 +96,7 @@ static void build_bench(kvq_problem & P, int n_kv, int L, int cap, ggml_type typ
             }
         }
     }
-    const size_t rs = row_size(type_prec);
+    const size_t rs = row_size(type_prec, D);
     std::vector<float> x(D);
     auto fill_rows = [&](std::vector<uint8_t> & dst, size_t n) {
         dst.resize(n*rs);
@@ -102,7 +104,7 @@ static void build_bench(kvq_problem & P, int n_kv, int L, int cap, ggml_type typ
             for (auto & e : x) {
                 e = nd(rng);
             }
-            quantize_row(type_prec, x.data(), dst.data() + r*rs);
+            quantize_row(type_prec, x.data(), dst.data() + r*rs, D);
         }
     };
     fill_rows(P.k, (size_t) P.n_tail*P.G);
@@ -227,7 +229,7 @@ static double time_fa(ggml_backend_t backend, int n_kv_real, int L, ggml_type ty
         } else {
             std::vector<uint8_t> qd(ggml_nbytes(t));
             for (int64_t r = 0; r < ggml_nelements(t)/D; ++r) {
-                quantize_row(type, x.data() + r*D, qd.data() + r*row_size(type));
+                quantize_row(type, x.data() + r*D, qd.data() + r*row_size(type, D), D);
             }
             ggml_backend_tensor_set(t, qd.data(), 0, qd.size());
         }
