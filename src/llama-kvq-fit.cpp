@@ -126,7 +126,7 @@ llama_kvq_fitter::llama_kvq_fitter(llama_kvq_store & store, const llama_kvq_fit_
     waiter = std::thread([this]() { loop(); });
 
     const std::string rem = fparams.rem == LLAMA_KVQ_REM_MERGE ? "merged into the last complete chunk" : format("own chunk of at least %d rows", fparams.min_rows);
-    LLAMA_LOG_INFO("%s: chunks of %d rows, up to %d chunks, K %d bits and V %d bits fitted per chunk on the device, rows after the last complete chunk: %s\n", __func__,
+    LLAMA_LOG_INFO("%s: chunks of %d rows, up to %d chunks, K %d bits and V %d bits fitted per chunk, rows after the last complete chunk: %s\n", __func__,
             C, n_chk, fparams.bits_k, fparams.bits_v, rem.c_str());
 }
 
@@ -150,7 +150,7 @@ llama_kvq_fitter::~llama_kvq_fitter() {
 size_t llama_kvq_fitter::plan(ggml_cgraph * gf, size_t lo, bool place) {
     ggml_backend_buffer_t buf  = store.shared_buffer();
     const size_t          size = place ? ggml_backend_buffer_get_size(buf) : SIZE_MAX/2;
-    const size_t          al   = 256;
+    const size_t          al   = std::max<size_t>(256, ggml_backend_buffer_get_alignment(buf));
 
     auto owner = [](ggml_tensor * t) {
         while (t->view_src) {
@@ -178,7 +178,7 @@ size_t llama_kvq_fitter::plan(ggml_cgraph * gf, size_t lo, bool place) {
         if (t->data || t->view_src || where.count(t)) {
             return;
         }
-        const size_t sz = GGML_PAD(ggml_nbytes(t), al);
+        const size_t sz = GGML_PAD(ggml_backend_buffer_get_alloc_size(buf, t), al);
         for (auto it = free_mem.begin(); it != free_mem.end(); ++it) {
             if (it->second >= sz) {
                 const size_t off = it->first;
@@ -263,9 +263,69 @@ size_t llama_kvq_fitter::plan(ggml_cgraph * gf, size_t lo, bool place) {
     return hi;
 }
 
+bool llama_kvq_fit_on_host(ggml_backend_t cpu, ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_KVQ_FIT);
+    const bool table = op->op_params[0] == GGML_KVQ_FIT_TABLE;
+    GGML_ASSERT(table || op->op_params[0] == GGML_KVQ_FIT_BITS);
+    ggml_init_params ip = { 3*ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * x = ggml_dup_tensor(ctx.get(), op->src[0]);
+    ggml_tensor * par = table ? nullptr : ggml_dup_tensor(ctx.get(), op->src[1]);
+    float avg_bits;
+    memcpy(&avg_bits, &op->op_params[1], sizeof(avg_bits));
+    ggml_tensor * result = table ? ggml_kvq_fit_table(ctx.get(), x, nullptr, op->op_params[2], op->op_params[1])
+                                 : ggml_kvq_fit_bits(ctx.get(), x, par, avg_bits);
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), 4, false);
+    ggml_build_forward_expand(graph, result);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu));
+    if (!buf) {
+        return false;
+    }
+    // A layer's sigma and allocation parameters are slices of a larger table.
+    // Copy only their rows, preserving the other heads and layers sharing the device allocation.
+    auto read = [](const ggml_tensor * src, ggml_tensor * dst) {
+        ggml_backend_tensor_get_2d(src, dst->data, 0, dst->nb[2], src->ne[2], src->nb[2], dst->nb[2]);
+    };
+    read(op->src[0], x);
+    if (par) {
+        read(op->src[1], par);
+    }
+    if (ggml_backend_graph_compute(cpu, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_tensor_set_2d(op, result->data, 0, result->nb[2], op->ne[2], op->nb[2], result->nb[2]);
+    return true;
+}
+
 void llama_kvq_fitter::compute(ggml_cgraph * gf, const char * what) {
-    if (!plan(gf, plan_lo, true) || ggml_backend_graph_compute_async(store.backend(), gf) != GGML_STATUS_SUCCESS) {
-        GGML_ABORT("%s: %s failed\n", __func__, what);
+    if (!plan(gf, plan_lo, true)) {
+        GGML_ABORT("%s: could not place %s\n", __func__, what);
+    }
+    const int n = ggml_graph_n_nodes(gf);
+    int start = 0;
+    if (host_backend) {
+        for (int i = 0; i < n; ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op != GGML_OP_KVQ_FIT || !((host_table && node->op_params[0] == GGML_KVQ_FIT_TABLE) ||
+                                                  (host_bits && node->op_params[0] == GGML_KVQ_FIT_BITS))) {
+                continue;
+            }
+            if (start < i && ggml_backend_graph_compute_range_async(store.backend(), gf, start, i) != GGML_STATUS_SUCCESS) {
+                GGML_ABORT("%s: %s failed\n", __func__, what);
+            }
+            ggml_backend_synchronize(store.backend());
+            if (!llama_kvq_fit_on_host(host_backend.get(), node)) {
+                GGML_ABORT("%s: CPU %s failed\n", __func__, what);
+            }
+            start = i + 1;
+        }
+    }
+    if (start < n) {
+        const ggml_status status = start == 0 ? ggml_backend_graph_compute_async(store.backend(), gf)
+                                              : ggml_backend_graph_compute_range_async(store.backend(), gf, start, n);
+        if (status != GGML_STATUS_SUCCESS) {
+            GGML_ABORT("%s: %s failed\n", __func__, what);
+        }
     }
 }
 
@@ -273,8 +333,12 @@ void llama_kvq_fitter::compute(ggml_cgraph * gf, const char * what) {
 void llama_kvq_fitter::dev_init() {
     const int64_t G      = store.n_head_kv();
     const int32_t n_lay  = (int32_t) layer_ids.size();
-    const size_t  al     = 256;
-    const size_t  shared = ggml_backend_buffer_get_size(store.shared_buffer());
+    ggml_backend_buffer_t buf = store.shared_buffer();
+    const size_t shared = ggml_backend_buffer_get_size(buf);
+    const size_t al = std::max<size_t>(256, ggml_backend_buffer_get_alignment(buf));
+    auto alloc_size = [&](ggml_tensor * t) {
+        return GGML_PAD(ggml_backend_buffer_get_alloc_size(buf, t), al);
+    };
 
     ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
     ctx_own.reset(ggml_init(ip));
@@ -316,15 +380,29 @@ void llama_kvq_fitter::dev_init() {
             ggml_tensor * node = ggml_graph_node(gf, i);
             if (node->op != GGML_OP_NONE && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE &&
                     !ggml_backend_supports_op(store.backend(), node)) {
-                throw std::runtime_error(format("the device does not run the fit op %s (%s)", ggml_op_desc(node), node->name));
+                if (node->op != GGML_OP_KVQ_FIT || (node->op_params[0] != GGML_KVQ_FIT_TABLE && node->op_params[0] != GGML_KVQ_FIT_BITS)) {
+                    throw std::runtime_error(format("the device does not run the fit op %s (%s)", ggml_op_desc(node), node->name));
+                }
+                if (!host_backend) {
+                    host_backend.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+                }
+                if (!host_backend || !ggml_backend_supports_op(host_backend.get(), node)) {
+                    throw std::runtime_error(format("no CPU implementation for fit mode %d", node->op_params[0]));
+                }
+                if (node->op_params[0] == GGML_KVQ_FIT_TABLE) {
+                    host_table = true;
+                    node->src[1] = nullptr; // CPU solver owns its workspace
+                } else {
+                    host_bits = true;
+                }
             }
         }
         return plan(gf, 0, false);
     };
     make_shr(1);
     const size_t inter  = std::max(measure(0, 1), measure(1, 1));
-    const size_t fixed  = GGML_PAD(ggml_nbytes(stage), al) + GGML_PAD(ggml_nbytes(cst[0]), al) + GGML_PAD(ggml_nbytes(cst[1]), al);
-    const size_t tab1   = GGML_PAD(ggml_nbytes(tab), al);
+    const size_t fixed  = alloc_size(stage) + alloc_size(cst[0]) + alloc_size(cst[1]);
+    const size_t tab1   = alloc_size(tab);
     n_grp = 0;
     for (int32_t ng = n_lay; ng >= 1; --ng) {
         make_shr(ng);
@@ -337,14 +415,17 @@ void llama_kvq_fitter::dev_init() {
         throw std::runtime_error(format("the shared memory of the store (%.1f MiB) is too small for the fitter", shared/1048576.0));
     }
     make_shr(n_grp);
-    ggml_backend_buffer_t buf  = store.shared_buffer();
+    if (host_backend) {
+        LLAMA_LOG_INFO("%s: KVQ fit table solver on %s, bit allocation on %s\n", __func__,
+                host_table ? "CPU" : ggml_backend_name(store.backend()), host_bits ? "CPU" : ggml_backend_name(store.backend()));
+    }
     uint8_t *             base = (uint8_t *) ggml_backend_buffer_get_base(buf);
     size_t off = 0;
     for (ggml_tensor * t : { stage, cst[0], cst[1], tab }) {
         if (ggml_backend_tensor_alloc(buf, t, base + off) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("failed to place the fitter tensors in the shared memory");
         }
-        off += GGML_PAD(ggml_nbytes(t), al);
+        off += alloc_size(t);
     }
     plan_lo = off;
     const size_t tables = measure(2, n_grp);
@@ -582,7 +663,7 @@ ggml_cgraph * llama_kvq_fitter::build_tables(const job & jb, int32_t n_lay, ggml
     const int64_t B = 2*n_lay*G;
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
     ggml_tensor * t    = ggml_view_3d(ctx, tab, KVQ_D, 2*KVQ_D + 3, B, tab->nb[1], tab->nb[2], 0);
-    ggml_tensor * work = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, ggml_kvq_fit_table_work_size(KVQ_D, B));
+    ggml_tensor * work = host_table ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I8, ggml_kvq_fit_table_work_size(KVQ_D, B));
     ggml_tensor * tb   = ggml_kvq_fit_table(ctx, t, work, (int) jb.n(), store.has_v_gain() ? (int) (n_lay*G) : (int) B);
     ggml_tensor * res  = ggml_cont(ctx, ggml_view_3d(ctx, tb, KVQ_D, 1, B, tb->nb[1], tb->nb[2], (2*KVQ_D + 2)*tb->nb[1]));
     ggml_set_output(res);

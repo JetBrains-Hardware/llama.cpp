@@ -68,6 +68,7 @@
 #include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/gemm.hpp"
+#include "ggml-sycl/kvq.hpp"
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/norm.hpp"
@@ -3405,6 +3406,63 @@ inline void ggml_sycl_op_sum(ggml_backend_sycl_context & ctx, ggml_tensor *dst) 
     sum_rows_f32_sycl(src0_dd, dst_dd, ne, 1, main_stream);
 }
 
+static void ggml_sycl_kvq_fit_pack(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * table = dst->src[0];
+    const ggml_tensor * par = dst->src[1];
+    const bool inverse = ggml_get_op_params_i32(dst, 0) == GGML_KVQ_FIT_PACK_INV;
+    const bool is_v = ggml_get_op_params_i32(dst, 1) != 0;
+    const size_t d = table->ne[0], batches = table->ne[2];
+    const size_t sx = table->nb[2]/sizeof(float), sp = par->nb[2]/sizeof(float);
+    const size_t sd = dst->nb[2]/ggml_type_size(dst->type);
+    const float * x = static_cast<const float *>(table->data);
+    const float * params = static_cast<const float *>(par->data);
+    void * output = dst->data;
+    constexpr size_t threads = 64;
+    ctx.stream()->parallel_for(sycl::nd_range<1>(batches*d*threads, threads), [=](sycl::nd_item<1> item) {
+        const size_t job = item.get_group(0), c = job % d, b = job / d, lane = item.get_local_id(0);
+        const float * bits = params + b*sp + d;
+        const float * row = x + b*sx + c*d;
+        uint32_t rank = 0;
+        float maximum = 0.0f;
+        for (size_t i = lane; i < d; i += threads) {
+            rank += bits[i] > bits[c] || (bits[i] == bits[c] && i < c);
+            if (bits[c] != 0.0f) {
+                maximum = sycl::fmax(maximum, sycl::fabs(row[i]));
+            }
+        }
+        rank = sycl::reduce_over_group(item.get_group(), rank, sycl::plus<uint32_t>());
+        const float scale = sycl::reduce_over_group(item.get_group(), maximum, sycl::maximum<float>()) / 127.0f;
+        if (inverse) {
+            int8_t * inv = static_cast<int8_t *>(output) + b*sd;
+            for (size_t i = lane; i < d; i += threads) {
+                const float q = scale > 0.0f ? sycl::clamp(sycl::rint(row[i]/scale), -127.0f, 127.0f) : 0.0f;
+                inv[is_v ? rank*d + i : i*d + rank] = (int8_t) q;
+            }
+        } else if (lane == 0) {
+            float * aux = static_cast<float *>(output) + b*sd;
+            aux[rank] = params[b*sp + c]*scale;
+            aux[d + c] = x[b*sx + d*d + c];
+            aux[2*d + rank] = bits[c];
+        }
+    });
+}
+
+// X is a column-major D x N matrix per head. The forward tables can be views
+// into a larger allocation, so take the batch strides from the tensors.
+static void ggml_sycl_kvq_fit_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    using oneapi::mkl::transpose;
+    const bool cov = ggml_get_op_params_i32(dst, 0) == GGML_KVQ_FIT_COV;
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * a = cov ? x : dst->src[1];
+    const int64_t d = x->ne[0];
+    SYCL_CHECK(CHECK_TRY_ERROR(oneapi::mkl::blas::column_major::gemm_batch(
+        *ctx.stream(), transpose::nontrans, cov ? transpose::trans : transpose::nontrans,
+        d, dst->ne[1], cov ? x->ne[1] : d, 1.0f,
+        static_cast<const float *>(a->data), d, int64_t(a->nb[2] / sizeof(float)),
+        static_cast<const float *>(x->data), d, int64_t(x->nb[2] / sizeof(float)), 0.0f,
+        static_cast<float *>(dst->data), d, int64_t(dst->nb[2] / sizeof(float)), dst->ne[2])));
+}
+
 inline void ggml_sycl_op_sum_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
@@ -6401,6 +6459,28 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_SUM:
             ggml_sycl_sum(ctx, dst);
             break;
+        case GGML_OP_KVQ_ATTN:
+            ggml_sycl_kvq_attention(ctx, dst);
+            break;
+        case GGML_OP_KVQ_FIT:
+            switch (ggml_get_op_params_i32(dst, 0)) {
+                case GGML_KVQ_FIT_MEAN:
+                case GGML_KVQ_FIT_GAIN:
+                case GGML_KVQ_FIT_CODE:
+                    ggml_sycl_kvq_fit_rows(ctx, dst);
+                    break;
+                case GGML_KVQ_FIT_COV:
+                case GGML_KVQ_FIT_ROT:
+                    ggml_sycl_kvq_fit_mat(ctx, dst);
+                    break;
+                case GGML_KVQ_FIT_PACK_INV:
+                case GGML_KVQ_FIT_PACK_AUX:
+                    ggml_sycl_kvq_fit_pack(ctx, dst);
+                    break;
+                default:
+                    return false;
+            }
+            break;
         case GGML_OP_SUM_ROWS:
             ggml_sycl_sum_rows(ctx, dst);
             break;
@@ -6459,7 +6539,11 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             ggml_sycl_arange(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
-            ggml_sycl_flash_attn_ext(ctx, dst);
+            if (dst->src[5] || dst->src[6] || ggml_flash_attn_ext_get_lse(dst)) {
+                ggml_sycl_kvq_flash(ctx, dst);
+            } else {
+                ggml_sycl_flash_attn_ext(ctx, dst);
+            }
             break;
         default:
             return false;
@@ -7007,7 +7091,14 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                     return false;
                 }
                 break;
+            case GGML_OP_KVQ_ATTN:
+            case GGML_OP_KVQ_FIT:
+                // Chunk counts and the temporary buffers change as compressed rows enter the cache.
+                return false;
             case GGML_OP_FLASH_ATTN_EXT:
+                if (node->src[5] || node->src[6] || ggml_flash_attn_ext_get_lse(node)) {
+                    return false;
+                }
                 if (ggml_sycl_flash_attn_ext_needs_sync(ctx->device, node)) {
                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to host wait in %s\n", __func__,
                                    ggml_op_name(node_op));
@@ -7312,6 +7403,14 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
     switch (op->op) {
+        case GGML_OP_KVQ_ATTN:
+            return op->src[0]->ne[0] <= 512;
+        case GGML_OP_KVQ_FIT: {
+            const int mode = ggml_get_op_params_i32(op, 0);
+            return mode == GGML_KVQ_FIT_MEAN || mode == GGML_KVQ_FIT_GAIN || mode == GGML_KVQ_FIT_CODE ||
+                   mode == GGML_KVQ_FIT_COV || mode == GGML_KVQ_FIT_ROT ||
+                   mode == GGML_KVQ_FIT_PACK_INV || mode == GGML_KVQ_FIT_PACK_AUX;
+        }
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
                 ggml_type src0_type = op->src[0]->type;
@@ -7744,8 +7843,10 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
-            // K/V row lists (ggml_flash_attn_ext_rows) and the log-sum-exp output (ggml_flash_attn_ext_lse) are not supported
-            return op->src[5] == nullptr && !ggml_flash_attn_ext_get_lse(op) && ggml_sycl_flash_attn_ext_supported(device, op);
+            if (op->src[5] || op->src[6] || ggml_flash_attn_ext_get_lse(op)) {
+                return ggml_sycl_kvq_flash_supported(op);
+            }
+            return ggml_sycl_flash_attn_ext_supported(device, op);
         default:
             return false;
     }

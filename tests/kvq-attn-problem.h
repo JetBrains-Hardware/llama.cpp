@@ -11,13 +11,14 @@
 #include <cstring>
 #include <vector>
 
-static const int D = 256;
+static constexpr int default_head_dim = 256;
 
 // step in units of sigma by bits, as in src/llama-kvq-codec.cpp
 static const float gauss_step[9] = { 0.0f, 1.596f, 0.9957f, 0.5860f, 0.3352f, 0.1881f, 0.1041f, 0.0569f, 0.0308f };
 
 // host copy of all inputs of one call, in the layouts of ggml_kvq_attn
 struct kvq_problem {
+    int head_dim = default_head_dim;
     int G = 4, n_rep = 6, L = 1;
     int n_crow = 8192, n_chunk = 0, n_coarse = 0, n_tail = 1, cap = 0;
     int nwk = 16, nwv = 8;
@@ -25,6 +26,7 @@ struct kvq_problem {
     ggml_type type_res  = GGML_TYPE_Q8_0;
     float scale = 1.0f/16.0f;
     bool  has_mask = true;
+    bool  no_vgain = false;
 
     // the codes and tables are given by logical chunk and uploaded into pages: chunk t goes to page pt[t]
     // of a pool of n_pages pages (the other pages are zero); empty pt: the identity, n_pages = 0: n_chunk
@@ -41,17 +43,18 @@ struct kvq_problem {
     std::vector<int32_t>     ridx; // [G][cap]
     std::vector<ggml_fp16_t> mask; // [L][n_kv]
 
+    int v_words() const { return nwv + (no_vgain ? 0 : 1); }
     int n_head() const { return G*n_rep; }
     int n_kv()   const { return n_coarse + n_tail; }
     int pages()  const { return n_pages > 0 ? n_pages : n_chunk; }
     int page(int t) const { return pt.empty() ? t : pt[t]; }
 };
 
-static size_t row_size(ggml_type type) {
+static size_t row_size(ggml_type type, int D) {
     return ggml_row_size(type, D);
 }
 
-static void quantize_row(ggml_type type, const float * x, uint8_t * dst) {
+static void quantize_row(ggml_type type, const float * x, uint8_t * dst, int D) {
     if (type == GGML_TYPE_F16) {
         ggml_fp32_to_fp16_row(x, (ggml_fp16_t *) dst, D);
     } else {
@@ -59,7 +62,7 @@ static void quantize_row(ggml_type type, const float * x, uint8_t * dst) {
     }
 }
 
-static void dequantize_row(ggml_type type, const uint8_t * src, float * y) {
+static void dequantize_row(ggml_type type, const uint8_t * src, float * y, int D) {
     ggml_get_type_traits(type)->to_float(src, y, D);
 }
 
@@ -76,7 +79,7 @@ struct kvq_graph {
     }
 };
 
-static ggml_tensor * new_cache_view(ggml_context * ctx, ggml_type type, int n_rows, int G, const char * name) {
+static ggml_tensor * new_cache_view(ggml_context * ctx, ggml_type type, int n_rows, int G, const char * name, int D) {
     // [D, G, n_rows] as in the KV cache, viewed as [D, n_rows, G]
     ggml_tensor * t = ggml_new_tensor_3d(ctx, type, D, G, n_rows);
     ggml_set_name(t, name);
@@ -91,13 +94,14 @@ static void set_named(ggml_context * ctx, const char * name, const void * data, 
     }
 }
 
-static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int mode, int reps, int n_top) {
+static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int mode, int reps, int n_top, int n_sink = 0) {
+    const int D = P.head_dim;
     auto * g = new kvq_graph;
     ggml_init_params ip = { ggml_tensor_overhead()*(64 + 8*reps) + ggml_graph_overhead_custom(8*reps + 64, false), nullptr, true };
     g->ctx = ggml_init(ip);
     ggml_context * ctx = g->ctx;
 
-    const bool attn = mode == GGML_KVQ_ATTN;
+    const bool attn = mode == GGML_KVQ_ATTN || mode == GGML_KVQ_ATTN_LSE;
 
     ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, P.n_head(), P.L);
     ggml_set_name(q, "q");
@@ -107,7 +111,7 @@ static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int 
         kc = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, P.nwk, P.n_crow, P.G, P.pages());
         ggml_set_name(kc, "kc");
         if (attn) {
-            vc = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, P.nwv + 1, P.n_crow, P.G, P.pages());
+            vc = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, P.v_words(), P.n_crow, P.G, P.pages());
             ggml_set_name(vc, "vc");
         }
         tab  = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, D*D + 3*D*sizeof(float), 2*P.G, P.pages());
@@ -115,8 +119,8 @@ static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int 
         ggml_set_name(tab, "tab");
         ggml_set_name(pt, "pt");
     }
-    ggml_tensor * k = new_cache_view(ctx, P.type_tail, P.n_tail, P.G, "k");
-    ggml_tensor * v = attn ? new_cache_view(ctx, P.type_tail, P.n_tail, P.G, "v") : nullptr;
+    ggml_tensor * k = P.n_tail ? new_cache_view(ctx, P.type_tail, P.n_tail, P.G, "k", D) : nullptr;
+    ggml_tensor * v = attn && P.n_tail ? new_cache_view(ctx, P.type_tail, P.n_tail, P.G, "v", D) : nullptr;
 
     ggml_tensor * rkv = nullptr, * ridx = nullptr;
     if (attn && P.cap > 0) {
@@ -133,8 +137,10 @@ static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int 
 
     g->gf = ggml_new_graph_custom(ctx, 8*reps + 64, false);
     for (int r = 0; r < reps; ++r) {
-        ggml_tensor * out = ggml_kvq_attn(ctx, q, kc, vc, tab, pt, k, v, rkv, ridx, mask, P.scale, P.n_coarse, P.n_crow, mode);
-        if (n_top > 0) {
+        ggml_tensor * out = mode == GGML_KVQ_SCORE_TOPK
+            ? ggml_kvq_score_topk(ctx, q, kc, tab, pt, k, mask, P.scale, P.n_coarse, P.n_crow, n_top, n_sink)
+            : ggml_kvq_attn(ctx, q, kc, vc, tab, pt, k, v, rkv, ridx, mask, P.scale, P.n_coarse, P.n_crow, mode | (attn && P.no_vgain ? GGML_KVQ_NO_VGAIN : 0));
+        if (n_top > 0 && mode != GGML_KVQ_SCORE_TOPK) {
             out = ggml_top_k(ctx, ggml_reshape_2d(ctx, out, P.n_coarse, P.G*P.L), n_top);
         }
         ggml_build_forward_expand(g->gf, out);
@@ -170,7 +176,7 @@ static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int 
     };
     if (P.n_coarse > 0) {
         set_pages("kc", P.kc.data(), P.nwk*sizeof(int32_t), 0);
-        set_pages("vc", P.vc.data(), (P.nwv + 1)*sizeof(int32_t), 0);
+        set_pages("vc", P.vc.data(), P.v_words()*sizeof(int32_t), 0);
         // the table slots of chunk t: the inverse table bytes, then the aux floats
         if (ggml_tensor * t = ggml_get_tensor(ctx, "tab")) {
             const size_t slot = D*D + 3*D*sizeof(float);
@@ -199,8 +205,8 @@ static kvq_graph * build_kvq(ggml_backend_t backend, const kvq_problem & P, int 
     return g;
 }
 
-static std::vector<float> run_kvq(ggml_backend_t backend, const kvq_problem & P, int mode) {
-    kvq_graph * g = build_kvq(backend, P, mode, 1, 0);
+static std::vector<float> run_kvq(ggml_backend_t backend, const kvq_problem & P, int mode, int n_top = 0, int n_sink = 0) {
+    kvq_graph * g = build_kvq(backend, P, mode, 1, n_top, n_sink);
     std::vector<float> res;
     if (!ggml_backend_supports_op(backend, g->out)) {
         delete g;
@@ -220,6 +226,7 @@ static std::vector<float> run_kvq(ggml_backend_t backend, const kvq_problem & P,
 static std::vector<float> run_kvq_streams(ggml_backend_t backend, const std::vector<const kvq_problem *> & Ps, int mode) {
     const int S = (int) Ps.size();
     const kvq_problem & P0 = *Ps[0];
+    const int D = P0.head_dim;
     const bool attn = mode == GGML_KVQ_ATTN;
 
     int n_coarse_max = 0, n_chunk_max = 0, n_pages = 0, n_kv_max = 0;
@@ -243,7 +250,7 @@ static std::vector<float> run_kvq_streams(ggml_backend_t backend, const std::vec
     ggml_tensor * kc = nullptr, * vc = nullptr, * tab = nullptr, * pt = nullptr;
     if (n_coarse_max > 0) {
         kc  = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, P0.nwk, n_crow, G, n_pages);
-        vc  = attn ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, P0.nwv + 1, n_crow, G, n_pages) : nullptr;
+        vc  = attn ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, P0.v_words(), n_crow, G, n_pages) : nullptr;
         tab = ggml_new_tensor_3d(ctx, GGML_TYPE_I8, D*D + 3*D*sizeof(float), 2*G, n_pages);
         pt  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_chunk_max, S);
     }
@@ -261,7 +268,7 @@ static std::vector<float> run_kvq_streams(ggml_backend_t backend, const std::vec
     ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_max, L, 1, S);
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, 64, false);
-    ggml_tensor * out = ggml_kvq_attn_streams(ctx, q, kc, vc, tab, pt, k, v, rkv, ridx, mask, P0.scale, nc.data(), n_crow, mode);
+    ggml_tensor * out = ggml_kvq_attn_streams(ctx, q, kc, vc, tab, pt, k, v, rkv, ridx, mask, P0.scale, nc.data(), n_crow, mode | (attn && P0.no_vgain ? GGML_KVQ_NO_VGAIN : 0));
     ggml_build_forward_expand(gf, out);
 
     std::vector<float> res;
@@ -317,7 +324,7 @@ static std::vector<float> run_kvq_streams(ggml_backend_t backend, const std::vec
                 pt_d[(size_t) s*n_chunk_max + c] = page;
                 const int rows = std::min(P.n_crow, P.n_coarse - c*P.n_crow);
                 for (int gi = 0; gi < G; ++gi) {
-                    const size_t rk = P.nwk*sizeof(int32_t), rv = (P.nwv + 1)*sizeof(int32_t);
+                    const size_t rk = P.nwk*sizeof(int32_t), rv = P.v_words()*sizeof(int32_t);
                     memcpy(kc_d.data() + (size_t) page*kc->nb[3] + (size_t) gi*kc->nb[2],
                         (const uint8_t *) P.kc.data() + ((size_t) gi*P.n_coarse + (size_t) c*n_crow)*rk, (size_t) rows*rk);
                     if (vc) {

@@ -1069,6 +1069,20 @@ void process_shaders() {
     string_to_spv("topk_radix_select_f32", "topk_radix_select.comp", {{"A_TYPE", "float"}});
     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
 
+    string_to_spv("kvq_fit_pack_inv", "kvq_fit_pack.comp", {{"PACK_INV", "1"}});
+    string_to_spv("kvq_fit_pack_aux", "kvq_fit_pack.comp", {});
+    string_to_spv("flash_attn_rel_bias", "flash_attn_rel_bias.comp", {});
+    string_to_spv("kvq_coarse_k", "kvq_attn.comp", {{"COARSE_K", "1"}});
+    string_to_spv("kvq_coarse_v", "kvq_attn.comp", {{"COARSE_V", "1"}});
+    string_to_spv("kvq_precise_k", "kvq_attn.comp", {{"PRECISE_K", "1"}});
+    string_to_spv("kvq_precise_v", "kvq_attn.comp", {{"PRECISE_V", "1"}});
+    string_to_spv("kvq_normalize", "kvq_attn.comp", {{"NORMALIZE", "1"}});
+    string_to_spv("kvq_compose", "kvq_attn.comp", {{"COMPOSE", "1"}});
+    string_to_spv("kvq_score", "kvq_attn.comp", {{"SCORE", "1"}});
+    string_to_spv("kvq_score_topk", "kvq_score_topk.comp", {});
+    string_to_spv("kvq_fit_rows", "kvq_fit_rows.comp", {});
+    string_to_spv("kvq_fit_rows_f64", "kvq_fit_rows.comp", {{"USE_FP64", "1"}});
+    string_to_spv("kvq_fit_mat", "kvq_fit_mat.comp", {});
     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));

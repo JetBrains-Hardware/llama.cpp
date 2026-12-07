@@ -729,6 +729,7 @@ struct vk_device_struct {
     bool external_memory_host {};
     bool external_semaphore {};
     bool fp16;
+    bool fp64;
     bool bf16;
     bool pipeline_robustness;
     bool memory_priority;
@@ -992,6 +993,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_kvq_fit_pack_inv, pipeline_kvq_fit_pack_aux;
+    vk_pipeline pipeline_flash_attn_rel_bias;
+    vk_pipeline pipeline_kvq_fit_mat, pipeline_kvq_fit_rows;
+    vk_pipeline pipeline_kvq_coarse_k, pipeline_kvq_coarse_v, pipeline_kvq_precise_k, pipeline_kvq_precise_v;
+    vk_pipeline pipeline_kvq_normalize, pipeline_kvq_compose, pipeline_kvq_score, pipeline_kvq_score_topk;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;

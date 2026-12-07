@@ -1,0 +1,39 @@
+#version 450
+
+// A workgroup computes an 8 x 8 tile of X X^T or F X. The GGML tensors
+// store columns contiguously and may have a gap between successive heads.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) readonly buffer Left   { float a[]; };
+layout(binding = 1) readonly buffer Right  { float x[]; };
+layout(binding = 2) writeonly buffer Result { float y[]; };
+layout(push_constant) uniform Params {
+    uint d, rows, inner, cov;
+    uint a_batch, x_batch, y_batch;
+    uint a_offset, x_offset, y_offset;
+} p;
+shared float a_tile[8][8];
+shared float x_tile[8][8];
+
+void main() {
+    uint col = gl_GlobalInvocationID.x, row = gl_GlobalInvocationID.y;
+    uint i = gl_LocalInvocationID.x, j = gl_LocalInvocationID.y;
+    uint b = gl_WorkGroupID.z;
+    uint a0 = p.a_offset + b * p.a_batch, x0 = p.x_offset + b * p.x_batch;
+    float sum = 0.0;
+    for (uint k = 0; k < p.inner; k += 8) {
+        a_tile[j][i] = col < p.d && k+j < p.inner ? a[a0 + (k+j)*p.d + col] : 0.0;
+        if (p.cov != 0) {
+            x_tile[j][i] = row < p.rows && k+i < p.inner ? x[x0 + (k+i)*p.d + row] : 0.0;
+        } else {
+            x_tile[j][i] = row < p.rows && k+i < p.inner ? x[x0 + row*p.d + k+i] : 0.0;
+        }
+        barrier();
+        for (uint t = 0; t < 8; ++t) {
+            sum = fma(a_tile[t][i], x_tile[j][t], sum);
+        }
+        barrier();
+    }
+    if (col < p.d && row < p.rows) {
+        y[p.y_offset + b*p.y_batch + row*p.d + col] = sum;
+    }
+}

@@ -18,10 +18,13 @@ class llama_kvq_store;
 class llama_io_write_i;
 class llama_io_read_i;
 
+// The caller must finish queued device writes before staging the input tables.
+LLAMA_API bool llama_kvq_fit_on_host(ggml_backend_t cpu, ggml_tensor * op);
+
 // fits and codes the coarse region of a packed store in fit mode (see llama_kvq_fit_params)
 // a job is a range of rows with one table set (a complete chunk, the rows after the last complete chunk, or a group of the
 // last complete chunk and these rows), its tasks are the (attention layer, kv head, K or V) triples
-// the whole fit runs on the device, on the main stream between the ubatches (ggml_kvq_fit), in the shared memory of the store
+// the fit runs on the device between ubatches, with a CPU fallback for the table solver and bit allocation, in the shared memory of the store
 // (llama_kvq_store::fit_alloc: idle between the ubatches), the attention layers in groups of n_grp:
 //   take: the metrics from the statistics on the host (K: the queries of the range; V: o_proj columns scaled by the mean
 //         sigmoid(gate)); per group: per layer rows [r0, r1) from the host store (the host ring keeps it complete) -> stage,
@@ -152,6 +155,9 @@ private:
 
     // device state: own buffer (idx, tinv); in the shared memory of the store at fixed offsets: stage, cst, tab, then the
     // intermediates of each graph from plan_lo on (plan)
+    ggml_backend_ptr        host_backend; // for TABLE/BITS only when the device lacks the op
+    bool                    host_table = false;
+    bool                    host_bits  = false;
     ggml_context_ptr        ctx_own;
     ggml_backend_buffer_ptr buf_own;
     ggml_context_ptr        ctx_shr;

@@ -439,7 +439,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 
     extra.end = (uintptr_t) dst->data + ggml_nbytes(dst);
 
-    if (dst->op != GGML_OP_FLASH_ATTN_EXT) {
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[5] || dst->src[6] || ggml_flash_attn_ext_get_lse(dst)) {
         return extra;
     }
 

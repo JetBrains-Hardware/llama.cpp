@@ -1,0 +1,59 @@
+#version 450
+#ifdef PACK_INV
+#extension GL_EXT_shader_8bit_storage : require
+#endif
+
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Table { float x[]; };
+layout(binding = 1) readonly buffer Parameters { float par[]; };
+#ifdef PACK_INV
+layout(binding = 2) writeonly buffer Result { int8_t inv[]; };
+#else
+layout(binding = 2) writeonly buffer Result { float aux[]; };
+#endif
+layout(push_constant) uniform Params {
+    uint d, is_v, x_batch, par_batch, out_batch;
+    uint x_offset, par_offset, out_offset;
+} p;
+shared uint ranks[64];
+shared float maxima[64];
+
+void main() {
+    uint c = gl_WorkGroupID.x, b = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x;
+    uint x0 = p.x_offset + b*p.x_batch, p0 = p.par_offset + b*p.par_batch;
+    uint out0 = p.out_offset + b*p.out_batch;
+    float bits = par[p0 + p.d + c];
+    uint rank = 0;
+    float maximum = 0.0;
+    for (uint i = lane; i < p.d; i += 64) {
+        float other = par[p0 + p.d + i];
+        rank += uint(other > bits || (other == bits && i < c));
+        if (bits != 0.0) {
+            maximum = max(maximum, abs(x[x0 + c*p.d + i]));
+        }
+    }
+    ranks[lane] = rank;
+    maxima[lane] = maximum;
+    barrier();
+    for (uint step = 32; step != 0; step /= 2) {
+        if (lane < step) {
+            ranks[lane] += ranks[lane + step];
+            maxima[lane] = max(maxima[lane], maxima[lane + step]);
+        }
+        barrier();
+    }
+    rank = ranks[0];
+    float scale = maxima[0] / 127.0;
+#ifdef PACK_INV
+    for (uint i = lane; i < p.d; i += 64) {
+        float q = scale > 0.0 ? clamp(roundEven(x[x0 + c*p.d + i] / scale), -127.0, 127.0) : 0.0;
+        inv[out0 + (p.is_v != 0 ? rank*p.d + i : i*p.d + rank)] = int8_t(int(q));
+    }
+#else
+    if (lane == 0) {
+        aux[out0 + rank] = par[p0 + c] * scale;
+        aux[out0 + p.d + c] = x[x0 + p.d*p.d + c];
+        aux[out0 + 2*p.d + rank] = bits;
+    }
+#endif
+}

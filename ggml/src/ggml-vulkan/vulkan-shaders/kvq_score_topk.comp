@@ -1,0 +1,37 @@
+#version 450
+// Keep a min-heap per saved-row list. Ties prefer the lower logical row.
+layout(local_size_x = 1) in;
+layout(binding=0) readonly buffer Scores { float scores[]; };
+layout(binding=1) buffer Output { uint out_words[]; };
+layout(push_constant) uniform Params {
+    uint scores_offset, score_stride, valid, sink, top, ids_offset, values_offset;
+} p;
+
+bool better(uint a, uint b, uint base) {
+    return scores[base+a] != scores[base+b] ? scores[base+a]>scores[base+b] : a<b;
+}
+
+void sift(uint heap, uint size, uint root, uint score_base) {
+    uint value=out_words[heap+root];
+    for (uint child=root*2+1; child<size; child=root*2+1) {
+        if (child+1<size && better(out_words[heap+child],out_words[heap+child+1],score_base)) { ++child; }
+        if (!better(value,out_words[heap+child],score_base)) { break; }
+        out_words[heap+root]=out_words[heap+child]; root=child;
+    }
+    out_words[heap+root]=value;
+}
+void main() {
+    uint group_id=gl_WorkGroupID.x;
+    uint base=p.scores_offset+group_id*p.score_stride, heap=p.ids_offset+group_id*p.top;
+    for (uint i=0;i<p.top;++i) { out_words[heap+i]=p.sink+i; }
+    for (uint i=p.top/2;i>0;--i) { sift(heap,p.top,i-1,base); }
+    for (uint row=p.sink+p.top;row<p.valid;++row) {
+        if (better(row,out_words[heap],base)) { out_words[heap]=row; sift(heap,p.top,0,base); }
+    }
+    for (uint size=p.top;size>1;--size) {
+        uint bottom=out_words[heap]; out_words[heap]=out_words[heap+size-1]; out_words[heap+size-1]=bottom;
+        sift(heap,size-1,0,base);
+    }
+    uint values=p.values_offset+group_id*p.top;
+    for (uint i=0;i<p.top;++i) { out_words[values+i]=floatBitsToUint(scores[base+out_words[heap+i]]); }
+}
