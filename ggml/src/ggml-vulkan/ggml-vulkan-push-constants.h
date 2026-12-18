@@ -201,6 +201,16 @@ struct vk_op_push_constants {
     float param4;
 };
 
+struct vk_shexp_gate_add_push_constants {
+    uint32_t ncols;
+    uint32_t n_tokens;
+    uint32_t off_gate_w;
+    uint32_t off_x;
+    uint32_t off_shexp;
+    uint32_t off_moe;
+    uint32_t off_dst;
+};
+
 struct vk_op_sleep_push_constants {
     uint32_t ticks;
 };
@@ -822,6 +832,28 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
 };
+
+// mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
+struct vk_op_moe_vec_push_constants {
+    uint32_t a_offset0;
+    uint32_t a_offset1;
+    uint32_t bias_offset0;  // the bias and scale offsets are UINT32_MAX if the tensor is absent
+    uint32_t bias_offset1;
+    uint32_t scale_offset0;
+    uint32_t scale_offset1;
+    uint32_t nb02;          // 0 for a dense MUL_MAT
+    uint32_t M;
+    uint32_t nei0;
+    uint32_t nb11;          // 0 if the expert slots share one input row
+    uint32_t nb12;
+    uint32_t nbi1;
+    uint32_t bias_stride;
+    uint32_t scale_stride;  // 0 if the experts share one weight scale
+    uint32_t scale_row;     // 1 if each row has its own weight scale
+    float alpha;
+    float limit;
+};
+static_assert(sizeof(vk_op_moe_vec_push_constants) <= 128, "sizeof(vk_op_moe_vec_push_constants) must be <= 128");
 
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;

@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-audio.h"
+#include "mtmd-impl.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
 #include "mtmd-helper-impl.h"
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -82,6 +84,48 @@ MAKE_TEST(test_image_preprocessor_longest_edge) {
         t.assert_equal(name + " width", expected.width, actual.width);
         t.assert_equal(name + " height", expected.height, actual.height);
     }
+}
+
+MAKE_TEST(test_pixtral_resize_opencv) {
+    mtmd_model model = {};
+    auto & hp = model.hparams;
+    hp.image_longest_edge = 1540;
+    hp.patch_size = 14;
+    hp.n_merge = 2;
+    hp.image_floor_before_align = true;
+    auto target = [&](int w, int h) {
+        return mtmd_image_preprocessor_longest_edge::get_target_size(hp, {w, h});
+    };
+    t.assert_equal("floor before alignment", 84, target(2000, 110).height);
+    hp.image_floor_before_align = false;
+    hp.image_round_half_even = true;
+    t.assert_equal("round before alignment", 112, target(2000, 110).height);
+    t.assert_equal("round 84.5 to even", 84, target(3080, 169).height);
+    t.assert_equal("thin image", 28, target(4000, 1).height);
+
+    hp.patch_size = 2;
+    hp.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+    for (int c = 0; c < 3; ++c) {
+        hp.image_mean[c] = 0.0f;
+        hp.image_std[c] = 1.0f;
+    }
+
+    mtmd_image_preprocessor_longest_edge preproc(&model);
+    mtmd_image_u8 img;
+    img.set_size({2, 2}, false);
+    img.set_pixel(1, 0, {255, 0, 0});
+    img.set_pixel(0, 1, {255, 0, 0});
+    const auto out = preproc.preprocess(img);
+    const auto & pixels = out.entries.at(0).get_ro_buf();
+    // cv2.resize(..., interpolation=cv2.INTER_CUBIC) on a float32 checkerboard
+    const float expected[] = {-0.23318481f, 0.16888428f, 0.83111572f, 1.23318481f};
+    for (int x = 0; x < 4; ++x) {
+        t.assert_true("red " + std::to_string(x), std::abs(pixels.at(3*x) - expected[x]) < 1e-6f);
+    }
+
+    img.set_size({2, 2}, true);
+    const auto placeholder = preproc.preprocess(img);
+    t.assert_true("placeholder", placeholder.entries.at(0).is_placeholder());
 }
 
 MAKE_TEST(test_image_preprocessor_dyn_size) {
@@ -394,6 +438,65 @@ MAKE_TEST(test_temporal_merge_grouping) {
         }
         t.assert_equal("remaining bitmap parts for " + name, groups.size(), n_bitmap_parts);
     }
+}
+
+//
+// projector registry
+//
+
+// Every projector the enum declares must have a name, and that name must map
+// back to it. Both halves matter, and neither needs a model file.
+//
+// A projector whose enum value survives a merge while its PROJECTOR_TYPE_NAMES
+// entry is lost still compiles, and every model using it then loads as
+// PROJECTOR_TYPE_UNKNOWN. Two projectors sharing a name compiles too, and
+// silently routes one model to the other's graph.
+MAKE_TEST(test_projector_registry) {
+    // Projectors that clip assigns to itself and never reads from a GGUF, so
+    // they are unnameable by construction rather than by omission. Keep this
+    // list at exactly the ones that are: an entry added here to quiet a
+    // failure is a projector no model can ever select.
+    const std::set<projector_type> internal_only = {
+        PROJECTOR_TYPE_MLP_NORM, // set from the tensor shapes, for Yi-type llava
+    };
+
+    std::map<std::string, projector_type> seen;
+
+    for (int i = 0; i < PROJECTOR_TYPE_UNKNOWN; i++) {
+        const projector_type ty = static_cast<projector_type>(i);
+
+        const auto it = PROJECTOR_TYPE_NAMES.find(ty);
+        if (it == PROJECTOR_TYPE_NAMES.end()) {
+            t.assert_equal("projector " + std::to_string(i) + " has a name",
+                           std::string(internal_only.count(ty) ? "internal-only" : "named"),
+                           std::string(internal_only.count(ty) ? "internal-only"
+                                                               : "missing from PROJECTOR_TYPE_NAMES"));
+            continue;
+        }
+        t.assert_equal("\"" + it->second + "\" is not an internal-only projector",
+                       std::string("selectable"),
+                       std::string(internal_only.count(ty) ? "named but listed internal-only"
+                                                           : "selectable"));
+
+        // The lookup every model load goes through, not the table read backwards.
+        t.assert_equal("\"" + it->second + "\" resolves to its own projector",
+                       std::to_string(static_cast<int>(ty)),
+                       std::to_string(static_cast<int>(projector_type_from_string(it->second))));
+
+        const auto dup = seen.find(it->second);
+        t.assert_equal("\"" + it->second + "\" names exactly one projector",
+                       std::string("unique"),
+                       dup == seen.end() ? std::string("unique")
+                                         : std::string("also names projector "
+                                                       + std::to_string(static_cast<int>(dup->second))));
+        seen[it->second] = ty;
+    }
+
+    // An unknown string must not resolve to a real projector: clip reads this
+    // straight out of the GGUF, so anything else turns a typo into a wrong graph.
+    t.assert_equal("an unregistered name resolves to UNKNOWN",
+                   std::to_string(static_cast<int>(PROJECTOR_TYPE_UNKNOWN)),
+                   std::to_string(static_cast<int>(projector_type_from_string("no-such-projector"))));
 }
 
 //
@@ -1292,6 +1395,16 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
 //
 // main
 //
+
+//
+// projector type names
+//
+
+MAKE_TEST(test_projector_type_legacy_names) {
+    // mmproj files from converters that predate the upstream name use glm5next as the projector type
+    t.assert_equal("glm5next", (int) PROJECTOR_TYPE_GLM5V, (int) projector_type_from_string("glm5next"));
+    t.assert_equal("unknown",  (int) PROJECTOR_TYPE_UNKNOWN, (int) projector_type_from_string("not-a-projector"));
+}
 
 int main(int argc, char ** argv) {
     testing t(std::cout);

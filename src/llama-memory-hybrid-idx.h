@@ -94,6 +94,19 @@ public:
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
 
+    // Storage of the per-ubatch k-pool state, handed from one batch context to the next (off with LLAMA_QSA_KPOOL_REUSE=0).
+    // The generation tags in it never need a clear, but a fresh context zero-fills one tag per cell on every decode.
+    struct kpool_scratch {
+        std::vector<uint32_t> is_new;
+        std::vector<uint32_t> rep_gen;
+        uint32_t generation = 0;
+
+        uint64_t n_take  = 0; // batch contexts that took the scratch
+        uint64_t n_reuse = 0; // of those, the ones that found it already sized
+    };
+
+    kpool_scratch & kpool_scratch_get() { return kpool_scr; }
+
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
@@ -122,6 +135,8 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    kpool_scratch kpool_scr;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -193,6 +208,8 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    // Most complete pools of any one sequence of the ubatch, so no token sees more. UINT32_MAX in the full-cache context.
+    uint32_t get_n_kpool_seq_max() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
@@ -228,6 +245,9 @@ private:
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
+
+    // Whether kpool_st holds the memory's scratch, given back on destruction (off with LLAMA_QSA_KPOOL_REUSE=0).
+    bool kpool_lent = false;
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;

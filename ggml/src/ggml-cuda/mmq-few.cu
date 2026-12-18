@@ -1532,8 +1532,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int64_t n_tokens      = ids->ne[1];
         const int64_t nentries      = n_tokens*n_expert_used;
         const int64_t nused         = std::min(ne02, nentries);
-        // an expert with c > 0 entries (at most one per token) has ceil(c/MMQ_FEW_NCOLS) pairs
-        npairs_max = (int) std::min(nused + (nentries - nused)/MMQ_FEW_NCOLS, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
+        // an expert with c > 0 entries has ceil(c/MMQ_FEW_NCOLS) pairs, c <= n_tokens holds only without the hash kernel (it allows repeated ids in a token)
+        npairs_max = (int) (nused + (nentries - nused)/MMQ_FEW_NCOLS);
+        if (!quantize_mmq_few_id_use_hash(ne02, n_expert_used, n_tokens)) {
+            npairs_max = (int) std::min<int64_t>(npairs_max, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
+        }
 
         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
@@ -1580,6 +1583,15 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         default:
             GGML_ABORT("unsupported type for few-row MMQ");
     }
+}
+
+// GGML_CUDA_MMQ_FEW_ARCH: 1 (default) = the A100 table on cc 8.0, 0 = off, 2 = the A100 table on every NVIDIA GPU with few-row MMQ
+static int mmq_few_arch_table() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_FEW_ARCH");
+        return env == nullptr ? 1 : atoi(env);
+    }();
+    return mode;
 }
 
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
@@ -1638,6 +1650,17 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
+    const int arch_table = mmq_few_arch_table();
+    if ((arch_table == 1 && cc == GGML_CUDA_CC_AMPERE) || arch_table == 2) { // A100: MTP verify products of 2..4 columns are DRAM bound in MMVQ
+        switch (type) {
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:   return 2;
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS: return 3;
+            case GGML_TYPE_Q8_0:   return 5;
+            default:               break;
+        }
+    }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
@@ -1674,9 +1697,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (!ids && src1->ne[2]*src1->ne[3] > 65535) {
         return false;
     }
-    // MUL_MAT_ID: the pairs are built in shared memory
-    if (ids && (2*src0->ne[2] + 1)*sizeof(int) > ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) {
-        return false;
+    // MUL_MAT_ID: without the hash kernel the pairs are built in shared memory with 2 ints per expert
+    if (ids && !quantize_mmq_few_id_use_hash(src0->ne[2], ids->ne[0], ids->ne[1])) {
+        const size_t  smpb    = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+        const int64_t max_exp = smpb >= sizeof(int) ? (int64_t) ((smpb / sizeof(int) - 1) / 2) : 0;
+        if (src0->ne[2] > max_exp) {
+            return false;
+        }
     }
     if (mmq_few_use_wmma(cc)) {
         if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {

@@ -137,7 +137,20 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
+    // host weights no placement moves off the host: the input-layer tensors (token_embd, per_layer_token_embd, ...) and the lazy
+    // tensors (read on demand from a mapping, never resident), in host buffer types
+    size_t host_bytes_input = 0;
+    size_t host_bytes_lazy  = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+
+    // file ranges of tensors copied from the mapping to a device, and of tensors that stay mapped
+    struct device_range {
+        uint16_t idx;
+        size_t   offs;
+        size_t   size;
+    };
+    std::vector<device_range> device_ranges;
+    std::vector<device_range> mapped_ranges;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -165,6 +178,10 @@ struct llama_model_loader {
 
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
+
+    // weights of a type that needs a weight scale whose file has no ".scale" tensor (converted before the scale was
+    // required): llama_model_base::load_tensors gives each of them a scale of 1.0
+    mutable std::set<std::string> default_scale_weights;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;

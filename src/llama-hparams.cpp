@@ -216,6 +216,11 @@ uint32_t llama_hparams::n_embd_r() const {
         return n_sconv_channels * (n_shortconv_l_cache - 1);
     }
 
+    if (n_embd_r_impl != 0) {
+        // for Inkling (attention conv state set by the model)
+        return n_embd_r_impl;
+    }
+
     if (n_shortconv_l_cache != 0) {
         // for LFM2 models
         return n_embd * (n_shortconv_l_cache - 1);
@@ -231,6 +236,11 @@ uint32_t llama_hparams::n_embd_r() const {
         // Conv state for Q, K, V: 3 * (d_conv - 1) * n_head * head_dim
         const uint32_t d_inner = n_head() * n_embd_head_kda;  // 32 * 128 = 4096
         return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
+    }
+
+    if (ssm_householder_count) {
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
     }
 
     // TODO: maybe support other convolution strides than 1
@@ -266,6 +276,10 @@ uint32_t llama_hparams::n_embd_s() const {
         // Full recurrent state: head_dim * head_dim * n_head
         // tensor shape for linear attention: [head_dim, head_dim, n_head]
         return n_embd_head_la * n_embd_head_la * n_head();  // 128 * 128 * 64 = 1048576
+    }
+
+    if (ssm_householder_count) {
+        return ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     // corresponds to Mamba's ssm_states size
