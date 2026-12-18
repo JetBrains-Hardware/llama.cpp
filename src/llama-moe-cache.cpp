@@ -326,6 +326,25 @@ struct moe_cache_lru {
         seen.assign(n_expert, 0);
     }
 
+    // clear all slot bindings when VRAM banks are temporarily evicted/reclaimed, preserving CRF frequency history
+    void reset_slots() {
+        key_of.assign(n_slots, -1);
+        for (int32_t s = 0; s < n_slots; ++s) {
+            prev[s] = s - 1;
+            next[s] = s + 1 < n_slots ? s + 1 : -1;
+        }
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = -1;
+            tail[c] = -1;
+        }
+        if (n_slots > 0) {
+            head[0] = 0;
+            tail[0] = n_slots - 1;
+        }
+        list_of.assign(n_slots, 0);
+        n_filled = 0;
+    }
+
     // move slot s to the most recently used end of list c
     void move(int32_t s, int c) {
         const int from = list_of[s];
@@ -1546,6 +1565,8 @@ struct llama_moe_cache::impl {
 
     // views used by copy_experts
     ggml_context_ptr ctx_views;
+    std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
+    bool vram_lent = false;
 
     bool device_lookup = false;
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
@@ -1952,7 +1973,7 @@ struct llama_moe_cache::impl {
         ctx_host  = init_ctx(n_tensors_host);
         ctx_views = init_ctx(2);
 
-        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
+        scalar_scales.clear();
 
         if (devices.size() == 1) {
             dma.init(model, devices[0].backend);
@@ -3339,6 +3360,101 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    void vram_lend() {
+        if (no_alloc || vram_lent) {
+            return;
+        }
+        size_t freed = 0;
+        for (device & d : devices) {
+            if (d.buf) {
+                freed += ggml_backend_buffer_get_size(d.buf.get());
+                d.buf.reset();
+            }
+            if (d.ctx) {
+                for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                    t->buffer = nullptr;
+                    t->data   = nullptr;
+                }
+            }
+        }
+        for (group & g : groups) {
+            if (g.dev.buf) {
+                freed += ggml_backend_buffer_get_size(g.dev.buf.get());
+                g.dev.buf.reset();
+            }
+            if (g.dev.ctx) {
+                for (ggml_tensor * t = ggml_get_first_tensor(g.dev.ctx.get()); t != nullptr; t = ggml_get_next_tensor(g.dev.ctx.get(), t)) {
+                    t->buffer = nullptr;
+                    t->data   = nullptr;
+                }
+            }
+        }
+        vram_lent = true;
+        LLAMA_LOG_INFO("%s: lent %.2f MiB of MoE cache VRAM for prefill (host pins preserved)\n", __func__, freed/1024.0/1024.0);
+    }
+
+    void vram_reclaim() {
+        if (no_alloc || !vram_lent) {
+            return;
+        }
+        size_t reclaimed = 0;
+        for (device & d : devices) {
+            if (!d.ctx) {
+                continue;
+            }
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache");
+            ggml_backend_buffer_clear(d.buf.get(), 0);
+            ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+            reclaimed += d.buf_size;
+        }
+        if (buf_host) {
+            ggml_backend_buffer_clear(buf_host.get(), 0xff);
+        }
+        for (group & g : groups) {
+            for (const auto & banks : g.scale_banks) {
+                if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
+                    const std::vector<float> ones(ggml_nelements(bank), 1.0f);
+                    ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
+                }
+            }
+        }
+        for (const auto & [dst, src] : scalar_scales) {
+            float v;
+            ggml_backend_tensor_get(src, &v, 0, sizeof(v));
+            ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
+        }
+        for (const auto & [t, copy] : resident) {
+            ggml_backend_tensor_set(copy, t->data, 0, ggml_nbytes(t));
+        }
+        for (group & g : groups) {
+            g.lru.reset_slots();
+            for (int32_t il : g.layers) {
+                if (layers[il].slot_map != nullptr) {
+                    int32_t * slots = (int32_t *) layers[il].slot_map->data;
+                    std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
+                    if (layers[il].owner == il) {
+                        g.lru.slot_map[il] = slots;
+                    }
+                }
+            }
+            if (g.dev.ok && g.dev.ctx) {
+                device & d = devices[g.id];
+                g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, false, "MoE cache state");
+                ggml_backend_buffer_clear(g.dev.buf.get(), 0);
+                const std::vector<float> tables = moe_cache_lru::device_tables();
+                ggml_backend_tensor_set(g.dev.decay, tables.data(), 0, ggml_nbytes(g.dev.decay));
+                ggml_backend_buffer_set_usage(g.dev.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                g.dev.host_newer = true;
+                g.dev.dev_newer  = false;
+                reclaimed += ggml_backend_buffer_get_size(g.dev.buf.get());
+            }
+            g.dev_newer = false;
+        }
+        vram_lent = false;
+        LLAMA_LOG_INFO("%s: reclaimed %.2f MiB of MoE cache VRAM for decode\n", __func__, reclaimed/1024.0/1024.0);
+    }
+
     void count_batch(const ggml_tensor * w, const std::vector<ggml_backend_copy_region> & regions) {
         if (bindings.find(w) == bindings.end()) {
             return;
@@ -4214,6 +4330,14 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
     }
+}
+
+void llama_moe_cache::vram_lend() {
+    pimpl->vram_lend();
+}
+
+void llama_moe_cache::vram_reclaim() {
+    pimpl->vram_reclaim();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

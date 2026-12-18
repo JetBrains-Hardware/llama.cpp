@@ -381,6 +381,9 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    llama_moe_cache_ptr moe_cache_lent;
+    bool moe_prefill_borrow        = false;
+    bool moe_prefill_borrow_active = false;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

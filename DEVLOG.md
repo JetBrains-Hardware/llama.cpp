@@ -59,3 +59,34 @@ Resident `llama-server` on port 8795 (`UD-IQ2_XXS` + `dspark-Q8_0`, `n_max=4`, `
 | `cuda_gemm` | 29.67 tok/s (33.6 ms/tok) | **30.87 tok/s** (32.3 ms/tok) | +4.0% | 172/330 (52.1%, identical) |
 | **Aggregate (768 tok)** | **35.17 tok/s** (21.84 s) | **36.48 tok/s** (21.05 s) | **+3.7%** | Bit-identical |
 
+---
+
+## Commit 3: Prefill VRAM borrow -- evict MoE cache for large prefill, shrink decode compute buffer (`src/llama-moe-cache.{h,cpp}`, `src/llama-context.{h,cpp}`)
+
+### Problem
+`sched_reserve()` permanently reserved the worst-case prefill compute buffer (`n_ubatch = 512 -> 3,189 MiB`, `n_ubatch = 2048 -> 3,715 MiB`) throughout decode, even though decode/DSpark verify (`<= 8` tokens) only needs `59.4 MiB`. Meanwhile, during large prefill we do not decode, so the MoE expert cache (`11.5-14.5 GiB`) sits idle in VRAM instead of funding a large prefill ubatch.
+
+### Changes
+- Added `llama_moe_cache::vram_lend()` and `vram_reclaim()` (preserving host `pins` and CRF frequency history; clearing tensor buffer/data pointers before re-allocating VRAM banks on reclaim).
+- Added opt-in `LLAMA_MOE_CACHE_PREFILL_BORROW=1` in `llama_context`:
+  - `sched_reserve()` reserves only `<= 8` tokens during decode (`59.4 MiB` vs `3,189 MiB`, freeing `3,130 MiB` of VRAM for the MoE expert cache).
+  - On prefill batches (`n_tokens > 8`), `decode()` lends `moe_cache` VRAM (`vram_lend()`), resets `sched`, and reserves the full `cparams.n_ubatch` (`2048` -> `3,715 MiB`).
+  - On returning to decode (`n_tokens <= 8`), `decode()` shrinks `sched` back to `59.0 MiB` and reclaims `moe_cache` VRAM (`vram_reclaim()`, ~141 ms).
+
+### Measurements
+Resident `llama-server` on port 8795 (`UD-IQ2_XXS` + `dspark-Q8_0`, `n_max=4`, `-fit off -cmoe --moe-cache-mib 14500`, `PIN_FRAC=0.82`, `DOWN_DMA=1`, `PREFILL_BORROW=1`, `cpu_share=0.35`, `-np 1 -c 65536 -fa on -t 16 -b 4096 -ub 2048`, greedy `temp=0.0`, thinking off):
+
+- Decode compute buffer: `3,189 MiB -> 59.4 MiB` (`-3,130 MiB`).
+- MoE expert cache during decode: `11,476 MiB (7.5%) -> 14,486 MiB (9.5%)` (`+3,010 MiB`).
+- `vram_lend` + prefill reserve (`ub=2048`, `3,715 MiB`): ~55 ms; shrink + `vram_reclaim` (`14,486 MiB`): ~141 ms.
+
+| Benchmark | Commit 2 (`11.5 GiB` cache, `ub=512`) | Commit 3 (`14.5 GiB` cache, `ub=2048` borrow) | Delta | DSpark Acceptance |
+|---|---:|---:|---:|---|
+| `cpp_lru` (256 tok) | 43.95 tok/s | **50.31 tok/s** (19.8 ms/tok) | **+14.5%** | 193/246 (78.5%) |
+| `py_parser` (256 tok) | 36.49 tok/s | **43.17 tok/s** (23.1 ms/tok) | **+18.3%** | 189/261 (72.4%) |
+| `cuda_gemm` (256 tok) | 30.87 tok/s | **34.25 tok/s** (29.1 ms/tok) | **+11.0%** | 173/326 (53.1%) |
+| **Decode Aggregate (768 tok)** | **36.48 tok/s** | **41.69 tok/s** | **+14.3%** | |
+| **`req_50k` prefill (41,564 tok)** | *(OOM at ub=2048 without borrow)* | **770.4 tok/s** (53.95 s) | | |
+| **`req_50k` post-prefill decode (121 tok)** | | **43.28 tok/s** (22.9 ms/tok) | | 93/108 (86.1%) |
+
+

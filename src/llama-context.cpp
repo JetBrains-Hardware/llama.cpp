@@ -872,6 +872,13 @@ llama_context::llama_context(
             if (!model.no_alloc()) {
                 moe_cache->warm();
             }
+            if (const char * e_pb = getenv("LLAMA_MOE_CACHE_PREFILL_BORROW"); e_pb != nullptr && atoi(e_pb) != 0) {
+                moe_prefill_borrow = true;
+                if (!model.no_alloc()) {
+                    LLAMA_LOG_INFO("%s: MoE cache: prefill VRAM borrow enabled (LLAMA_MOE_CACHE_PREFILL_BORROW=1, decode reserve <= 8 tokens, full ubatch=%u borrows cache VRAM)\n",
+                        __func__, cparams.n_ubatch);
+                }
+            }
         }
         if (lm_enabled && !moe_cache) {
             lm_enabled = false;
@@ -1000,6 +1007,7 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+    moe_cache_lent.reset();
 
     // the compute buffers shared with the parent context are sized for the graphs of both, not by the expectation of this context
     if (sched_child) {
@@ -1334,7 +1342,10 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    if (moe_prefill_borrow && !moe_prefill_borrow_active && (moe_cache || moe_cache_lent || cparams.moe_cache_size > 0)) {
+        n_tokens = std::min(n_tokens, std::max<uint32_t>(n_seqs, 8u));
+    }
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -3204,6 +3215,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
+    }
+
+    if (moe_prefill_borrow) {
+        const bool is_prefill = batch_inp.tokens.size() > 8u;
+        if (is_prefill && moe_cache && !moe_prefill_borrow_active) {
+            synchronize();
+            gf_res_prev_active = nullptr;
+            moe_cache->vram_lend();
+            moe_cache_lent = std::move(moe_cache);
+            moe_prefill_borrow_active = true;
+            sched.reset();
+            sched_need_reserve = true;
+            sched_reserve();
+        } else if (!is_prefill && moe_prefill_borrow_active && moe_cache_lent) {
+            synchronize();
+            gf_res_prev_active = nullptr;
+            moe_prefill_borrow_active = false;
+            sched.reset();
+            sched_need_reserve = true;
+            sched_reserve();
+            moe_cache = std::move(moe_cache_lent);
+            moe_cache->vram_reclaim();
+        }
     }
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
