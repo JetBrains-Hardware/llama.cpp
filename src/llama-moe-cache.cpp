@@ -1272,11 +1272,13 @@ struct llama_moe_cache::impl {
     // The cache owns one copy queue. Source pointers refer to immutable expert weights.
     struct down_dma {
         bool enabled = false;
+        bool general = false;
         bool tried   = false;
         ggml_backend_ptr queue;
         ggml_backend_event_ptr start, ready;
         struct region { const void * src; size_t offset, size; };
-        region parts[24];
+        static constexpr int max_parts = 64;
+        region parts[max_parts];
         size_t splits = 0;
         size_t immediate = 0;
         int count = 0;
@@ -1285,18 +1287,24 @@ struct llama_moe_cache::impl {
 
         ~down_dma() {
             if (tried) {
-                LLAMA_LOG_INFO("Gemma MoE down DMA: %zu split waits, %zu serial fallbacks\n", splits, immediate);
+                LLAMA_LOG_INFO("MoE down DMA: %zu split waits, %zu serial fallbacks\n", splits, immediate);
             }
         }
 
         void init(const llama_model & model, ggml_backend_t backend) {
-            static const bool opt_in = [] {
+            static const bool opt_gemma = [] {
                 const char * value = std::getenv("LLAMA_MOE_CACHE_GEMMA_DMA");
                 return value && std::strcmp(value, "1") == 0;
             }();
-            if (opt_in && model.arch == LLM_ARCH_GEMMA4 && model.hparams.n_expert_used_max() == 8) {
+            static const bool opt_general = [] {
+                const char * value = std::getenv("LLAMA_MOE_CACHE_DOWN_DMA");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            const bool want_gemma = opt_gemma && model.arch == LLM_ARCH_GEMMA4 && model.hparams.n_expert_used_max() == 8;
+            if (want_gemma || opt_general) {
                 const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
                 enabled = reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1;
+                general = enabled && opt_general;
             }
         }
 
@@ -1308,7 +1316,8 @@ struct llama_moe_cache::impl {
                 if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
                     continue;
                 }
-                if (t->op != GGML_OP_GET_ROWS && t->op != GGML_OP_MUL_MAT_ID && t->op != GGML_OP_GLU) {
+                if (t->op != GGML_OP_GET_ROWS && t->op != GGML_OP_MUL_MAT_ID && t->op != GGML_OP_GLU &&
+                        t->op != GGML_OP_UNARY && t->op != GGML_OP_MUL && t->op != GGML_OP_SCALE && t->op != GGML_OP_CONT) {
                     return 0;
                 }
                 for (int k = 0; k < GGML_MAX_SRC; ++k) {
@@ -3269,14 +3278,19 @@ struct llama_moe_cache::impl {
             }
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
-            const bool defer = dma.enabled && src == l.slot_map && ip == 1 && l.experts.size() == 2 && !fills.empty() &&
+            const bool use_reader    = reader && !pins.has(w);
+            const bool defer_gemma = dma.enabled && !dma.general && src == l.slot_map && ip == 1 && l.experts.size() == 2 && !fills.empty() &&
                 ids.size() <= 24 && bank->type == GGML_TYPE_Q5_1 && bank->ne[0] == 704 && bank->ne[1] == 2816 &&
                 g.banks[0]->type == GGML_TYPE_Q4_K && (dma.join = down_dma::boundary(graph, g.banks[0], bank)) > 0;
+            const bool defer_general = dma.general && (src == l.slot_map || src == l.slot_map_cpu) && ip + 1 == l.experts.size() &&
+                l.experts.size() >= 2 && !fills.empty() && !use_reader && fills.size() <= (size_t) down_dma::max_parts &&
+                (dma.join = down_dma::boundary(graph, g.banks[0], bank)) > 0;
+            const bool defer = defer_gemma || defer_general;
             // Filter only direct writes to this bank. Scale writes and reader jobs stay on their normal path.
             const auto & send = ggml_backend_tensor_set_async;
             const auto ggml_backend_tensor_set_async = [&](ggml_backend_t b, ggml_tensor * t, const void * data,
                                                             size_t offset, size_t size) {
-                if (defer && t == bank && dma.count < 24) {
+                if (defer && t == bank && dma.count < down_dma::max_parts) {
                     dma.bank = bank;
                     dma.parts[dma.count++] = { data, offset, size };
                 } else {
@@ -3284,7 +3298,6 @@ struct llama_moe_cache::impl {
                 }
             };
             const size_t expert_size = w->nb[2];
-            const bool use_reader    = reader && !pins.has(w);
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
