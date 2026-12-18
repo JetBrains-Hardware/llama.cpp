@@ -1148,11 +1148,14 @@ struct moe_cache_pins {
         return ptrs.empty();
     }
 
-    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
+    // with -lm auto (unless --no-host), or -lm mmap with LLAMA_MOE_CACHE_PIN_MMAP=1, page-lock the mmap'd data of these weights in place for faster uploads
+    // default cap is half of RAM minus 4 GiB (divided among GPUs on Windows); override with LLAMA_MOE_CACHE_PIN_MAX_MIB or LLAMA_MOE_CACHE_PIN_FRAC
     // returns the bytes newly pinned by this call
     size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
-        // -lm mmap and --no-host keep the weights pageable
-        if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
+        const char * env_pin_mmap = getenv("LLAMA_MOE_CACHE_PIN_MMAP");
+        const bool pin_mmap = env_pin_mmap != nullptr && atoi(env_pin_mmap) != 0;
+        const bool mode_ok = model.load_mode() == LLAMA_LOAD_MODE_AUTO || (pin_mmap && model.load_mode() == LLAMA_LOAD_MODE_MMAP);
+        if (!mode_ok || model.no_host() || mappings.empty()) {
             return 0;
         }
 
@@ -1199,13 +1202,27 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free (overridable via LLAMA_MOE_CACHE_PIN_MAX_MIB / LLAMA_MOE_CACHE_PIN_FRAC)
         // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
         size_t ram_free;
         size_t ram_total;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
         const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+        double pin_frac = 0.5;
+        if (const char * env_frac = getenv("LLAMA_MOE_CACHE_PIN_FRAC"); env_frac != nullptr && *env_frac != '\0') {
+            const double v = atof(env_frac);
+            if (v > 0.0 && v <= 0.95) {
+                pin_frac = v;
+            }
+        }
+        const size_t cap_by_frac = (size_t) ((double) ram_total * pin_frac);
+        size_t budget = cap_by_frac > margin ? cap_by_frac - margin : 0;
+        if (const char * env_mib = getenv("LLAMA_MOE_CACHE_PIN_MAX_MIB"); env_mib != nullptr && *env_mib != '\0') {
+            const long long v = atoll(env_mib);
+            if (v > 0) {
+                budget = (size_t) v * 1024ull * 1024ull;
+            }
+        }
 #ifdef _WIN32
         size_t n_dev = 0;
         for (const auto & d : model.devices) {
@@ -2116,6 +2133,27 @@ struct llama_moe_cache::impl {
         }
         size_t n_preferred = 0;
 
+        const auto mappings = no_alloc ? std::vector<llama_model::mapping>{} : model.get_mappings();
+        const size_t mem_before = no_alloc ? 0 : llama_moe_cache_mem_available();
+        size_t newly_pinned = 0;
+        if (!no_alloc) {
+            // pin the mmap'd host experts that fit in the pin budget before supports_in_graph() so their uploads use fast DMA (and in-graph fill if supported)
+            std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
+            for (const group & g : groups) {
+                if (g.n_slots == 0) {
+                    continue;
+                }
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
+                auto & experts = reg_experts[reg];
+                for (int32_t il : g.layers) {
+                    experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
+                }
+            }
+            for (const auto & [reg, experts] : reg_experts) {
+                newly_pinned += pins.pin(model, reg, experts, mappings);
+            }
+        }
+
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -2203,26 +2241,6 @@ struct llama_moe_cache::impl {
         }
 
         if (!no_alloc) {
-            const auto mappings = model.get_mappings();
-
-            // pin the mmap'd host experts that fit in the pin budget so their uploads use fast DMA
-            std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
-            for (const group & g : groups) {
-                if (g.n_slots == 0) {
-                    continue;
-                }
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
-                auto & experts = reg_experts[reg];
-                for (int32_t il : g.layers) {
-                    experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
-                }
-            }
-            const size_t mem_before = llama_moe_cache_mem_available();
-            size_t newly_pinned = 0;
-            for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings);
-            }
-
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
             // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
             // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
@@ -2903,9 +2921,12 @@ struct llama_moe_cache::impl {
         if (!ggml_backend_supports_op(backend, assign) || !ggml_backend_supports_op(backend, build_book(ctx.get(), g, g.layers.front(), assign))) {
             return false;
         }
+        const char * env_ig_pinned = getenv("LLAMA_MOE_CACHE_IN_GRAPH_PINNED");
+        const bool allow_pinned = env_ig_pinned != nullptr && atoi(env_ig_pinned) != 0;
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
+                const bool host_ok = ggml_backend_buffer_get_type(w->buffer) == buft_host || (allow_pinned && pins.has(w));
+                if (!host_ok ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign))) {
                     return false;
                 }
