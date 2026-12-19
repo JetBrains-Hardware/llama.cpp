@@ -616,6 +616,31 @@ In `ggml_cuda_fattn_mma_get_config_ampere` (`fattn-mma-f16.cuh:87-90`, used by R
 
 - Recorded Commits 34 (`6fbca18be`, `DKQ=512, DV=512` MMA FlashAttention + `V_is_K_view`: `1.62x` faster decode FA, `1.54x` faster prefill FA, `41.69 t/s` peak on `req_32k.json` T1) and 35 (`8c60f563b`, default `--spec-draft-n-max` to `dflash.block_size=5` for anchor-first DSpark drafts), reverted CPU `MUL_MAT_ID` parallel `memset` regression, and detailed handoff for Priority #1 (CUDA graph recaptures), Priority #2 (dense `MUL_MAT` HBM3e utilization), and Priority #3 (`dspark` `IQ2_XS`/`IQ2_S` expert quantization with imatrix).
 
+---
+
+## Commit 37: Cache `ggml_gallocr` allocation plans across graph topologies to eliminate CUDA graph recaptures (`ggml/include/ggml-alloc.h`, `ggml/src/ggml-alloc.c`, `ggml/src/ggml-backend.cpp`)
+
+### Problem
+On `req_32k.json` T1 with variable speculative verify batch size (`k=1..6`, `--spec-draft-p-min 0.55`, `moe_cache` active so `gf_small` is disabled), decode triggered `17` `sched_graph_realloc` events and `3,115` CUDA graph captures (`2,841` direct calls, `gpu_launch=8.97 ms/step` avg across `n=50/100/150`). Root cause: whenever the graph topology briefly switched away from `n_nodes=6596` (e.g. compressed-KV block write or `k=1` steps) and returned on a smaller `k` (`k=2` or `k=3`), `ggml_gallocr_reserve_n` overwrote `galloc->node_allocs` with the smaller `k`'s sizes (`max=40960` instead of `122880`), forcing repeated re-reservations as `k` climbed back up (`k=2 -> 4 -> 5 -> 6`) and shifting every compute-buffer `data` pointer across all 40 layers (up to `3.0x` offset jumps).
+
+### Changes
+- `ggml/include/ggml-alloc.h`, `ggml/src/ggml-alloc.c`:
+  - Added an 8-slot LRU plan cache (`GGML_GALLOCR_MAX_PLANS = 8`) inside `ggml_gallocr` storing `(n_nodes, n_leafs, generation, node_buffer_ids, leaf_buffer_ids, node_allocs, leaf_allocs)` for non-shared allocators.
+  - Before `ggml_gallocr_reserve_n_impl` overwrites the active plan, saves it into the plan cache by O(1) pointer move (automatically invalidated whenever `galloc->generation` increments on buffer replacement or `ggml_gallocr_release`).
+  - Added `ggml_gallocr_alloc_graph_n(galloc, graph, node_buffer_ids, leaf_buffer_ids)` which restores a matching cached plan (exact topology + buffer-id match and every tensor fits `size_max`) via O(1) pointer swap and allocates the graph with identical `data` addresses.
+- `ggml/src/ggml-backend.cpp`:
+  - In `ggml_backend_sched_alloc_splits`, tries `ggml_gallocr_alloc_graph_n` before falling back to `ggml_gallocr_reserve_n`.
+
+### Measurements (RTX 5090, single-turn T1, GPU `dspark_exp_q2k`, `17,164 MiB` cache, `--spec-draft-p-min 0.55`, `cs=0.45`)
+- `req_32k.json` T1 (28.5k ctx, 512 tok, `acc=355/466 = 76.2%`, `mean_acc=3.52`):
+  - `sched_graph_realloc` (`n_same`): `17 -> 3` (`-82%`).
+  - `PROF_DEC cuda_graph` (`calls=16000`): `launch` `10,044 -> 12,802` (`+27.5%`), `capture` `3,115 -> 1,747` (`-43.9%`), `direct` `2,841 -> 1,451` (`-48.9%`).
+  - `gpu_launch`: `13.54 / 6.49 / 6.87` (avg `8.97 ms/step`) -> `8.80 / 3.70 / 2.99` (avg `5.16 ms/step`, `-3.81 ms/step`).
+  - Single-turn T1 decode: `37.72 - 40.10 t/s` (`13.55 - 12.74 s`) -> **`41.52 - 41.53 t/s`** (`12.30 - 12.31 s`, `pp=1929.0 t/s`).
+- `req_50k.json` T1 (43.6k ctx, 107 tok, `acc=80/102 = 78.4%`, `mean_acc=4.08`): `31.61 t/s` (`3.35 s`, `pp=1696.0 t/s`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.102183`, `mean_lp_diff=0.003423` (`pp=3461.1 t/s`, `tg=21.62 t/s`).
+
+
 
 
 
