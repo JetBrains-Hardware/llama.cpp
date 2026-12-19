@@ -213,9 +213,9 @@ void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64
         }
     };
 
-    // split prompt-sized gathers over a few threads (the CPU GET_ROWS they replace is multi-threaded)
+    // split prompt-sized gathers over up to 16 threads (the CPU GET_ROWS they replace is multi-threaded)
     const int64_t n_elem = n_ids*nc;
-    const int     n_thr  = (int) std::min<int64_t>(8, std::max<int64_t>(1, n_elem >> 18));
+    const int     n_thr  = (int) std::min<int64_t>(16, std::max<int64_t>(1, n_elem >> 17));
     if (n_thr <= 1) {
         run(0, n_ids);
         return;
@@ -1189,28 +1189,54 @@ static void dsv4_set_kq_mask(
     GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
+    const int64_t n_kv = dst->ne[0];
+
+    auto run_rows = [&](auto fn) {
+        const int64_t n_total = (int64_t) n_tokens * n_kv;
+        const int n_thr = n_total >= (1ll << 20) ? (int) std::min<int64_t>(16, std::max<int64_t>(1, n_tokens / 64)) : 1;
+        if (n_thr <= 1) {
+            fn(0, (int64_t) n_tokens);
+            return;
+        }
+        std::vector<std::thread> workers;
+        workers.reserve(n_thr - 1);
+        const int64_t per = ((int64_t) n_tokens + n_thr - 1) / n_thr;
+        for (int t = 1; t < n_thr; ++t) {
+            const int64_t i0 = std::min<int64_t>(n_tokens, t * per);
+            const int64_t i1 = std::min<int64_t>(n_tokens, i0 + per);
+            if (i0 < i1) {
+                workers.emplace_back(fn, i0, i1);
+            }
+        }
+        fn(0, std::min<int64_t>(n_tokens, per));
+        for (auto & w : workers) {
+            w.join();
+        }
+    };
+
     if (plan.pool) {
         // unified compressed cache: a token sees the rows its sequence maps for its first n_visible blocks
         GGML_ASSERT(n_stream == 1 && plan.seq.size() == n_tokens);
 
-        const int64_t n_kv = dst->ne[0];
-        const int64_t ps   = plan.pool->get_page_size();
+        const int64_t ps = plan.pool->get_page_size();
 
         const auto fill = [&](auto * data, auto zero, auto ninf) {
-            for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
-                auto * row = data + i*n_kv;
-                std::fill(row, row + n_kv, ninf);
+            run_rows([&](int64_t i0, int64_t i1) {
+                for (int64_t i = i0; i < i1; ++i) {
+                    auto * row = data + i*n_kv;
+                    std::fill(row, row + n_kv, ninf);
 
-                const int64_t n_visible = plan.n_visible[i];
-                const auto & table = plan.pool->get_table(plan.seq[i]);
-                for (int64_t lp = 0; lp*ps < n_visible; ++lp) {
-                    GGML_ASSERT(lp < (int64_t) table.size() && table[lp] >= 0);
-                    const int64_t r0 = (int64_t) table[lp]*ps;
-                    const int64_t n  = std::min(ps, n_visible - lp*ps);
-                    GGML_ASSERT(r0 + n <= n_kv);
-                    std::fill(row + r0, row + r0 + n, zero);
+                    const int64_t n_visible = plan.n_visible[i];
+                    const auto & table = plan.pool->get_table(plan.seq[i]);
+                    for (int64_t lp = 0; lp*ps < n_visible; ++lp) {
+                        GGML_ASSERT(lp < (int64_t) table.size() && table[lp] >= 0);
+                        const int64_t r0 = (int64_t) table[lp]*ps;
+                        const int64_t n  = std::min(ps, n_visible - lp*ps);
+                        GGML_ASSERT(r0 + n <= n_kv);
+                        std::fill(row + r0, row + r0 + n, zero);
+                    }
                 }
-            }
+            });
         };
 
         if (dst->type == GGML_TYPE_F32) {
@@ -1221,28 +1247,26 @@ static void dsv4_set_kq_mask(
         return;
     }
 
+    const auto fill_contiguous = [&](auto * data, auto ninf) {
+        using T = std::remove_reference_t<decltype(*data)>;
+        run_rows([&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) {
+                auto * row = data + i*n_kv;
+                const int64_t nv = std::clamp<int64_t>(plan.n_visible[i], 0, n_kv);
+                if (nv > 0) {
+                    memset(row, 0, (size_t) nv * sizeof(T));
+                }
+                if (nv < n_kv) {
+                    std::fill(row + nv, row + n_kv, ninf);
+                }
+            }
+        });
+    };
+
     if (dst->type == GGML_TYPE_F32) {
-        float * data = (float *) dst->data;
-
-        for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
-            const int32_t n_visible = plan.n_visible[i];
-
-            for (int64_t j = 0; j < dst->ne[0]; ++j) {
-                data[i*dst->ne[0] + j] = j < n_visible ? 0.0f : -INFINITY;
-            }
-        }
+        fill_contiguous((float *) dst->data, -INFINITY);
     } else if (dst->type == GGML_TYPE_F16) {
-        ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
-        const ggml_fp16_t fp16_ninf = llama_cast<ggml_fp16_t>(-INFINITY);
-        const ggml_fp16_t fp16_zero = llama_cast<ggml_fp16_t>(0.0f);
-
-        for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
-            const int32_t n_visible = plan.n_visible[i];
-
-            for (int64_t j = 0; j < dst->ne[0]; ++j) {
-                data[i*dst->ne[0] + j] = j < n_visible ? fp16_zero : fp16_ninf;
-            }
-        }
+        fill_contiguous((ggml_fp16_t *) dst->data, llama_cast<ggml_fp16_t>(-INFINITY));
     }
 }
 
@@ -1974,8 +1998,20 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
-    for (auto & input : inputs) {
-        input->set_input(ubatch);
+    static const bool prof_pf = getenv("LLAMA_DSV41_PROF_PREFILL") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_PREFILL")) != 0;
+    if (!prof_pf || ubatch->n_tokens <= 32) {
+        for (auto & input : inputs) {
+            input->set_input(ubatch);
+        }
+        return;
+    }
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const int64_t t0 = ggml_time_us();
+        inputs[i]->set_input(ubatch);
+        const double ms = (ggml_time_us() - t0)/1000.0;
+        if (ms >= 1.0) {
+            LLAMA_LOG_INFO("  set_input[%zu] (%s): %.1f ms\n", i, typeid(*inputs[i]).name(), ms);
+        }
     }
 }
 

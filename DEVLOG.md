@@ -131,6 +131,32 @@ Even with `PREFETCH_EXPERTS=1, DEPTH=4`, 41.5k prefill was 26.40 s (1,574 tok/s)
 | Default checkpoints | 10 uneven | 1,574.4 tok/s | 26.40 s | |
 | **`--ctx-checkpoints 0`** | **5 x 8192 + 1 x 605** | **2,303.9 tok/s** | **18.04 s** | `set_inputs=506-544 ms`, `compute=2,502-2,729 ms` (**2,717 tok/s steady-state**, saturating PCIe 5.0 x16) |
 
+---
+
+## Commit 6: Multi-thread `dsv4_set_kq_mask` and 16-thread host Engram gather (`src/llama-graph.cpp`, `src/models/deepseek41.cpp`)
+
+### Problem
+Live `nvidia-smi dmon -s put` at `ub=16384` (no DSpark, `--ctx-checkpoints 0`) showed the RTX 5090 pegged at 495-526 W (100% SM, 55-63% mem) during `compute` (12.2 s), interrupted by 3 dead GPU pauses (85-90 W, 0% SM, 3.24 s total = 20% of prefill) during `set_inputs()`.
+Per-input profiling revealed:
+- `llm_graph_input_dsv4::set_input` (attention masks): `1,565 ms` (single-threaded branchy loop filling 3 giant masks)
+- `llm_graph_input_dsv41::set_input` (Engram NVMe gather): `1,450 ms` (`prefetch=594 ms`, `gather=534 ms`, `upload=122 ms`, capped at 8 threads)
+- `llm_graph_input_embd::set_input`: `151 ms`
+
+### Changes
+- Parallelized `dsv4_set_kq_mask()` across up to 16 threads using `memset` + `std::fill` instead of a single-threaded branchy inner loop (`src/llama-graph.cpp`).
+- Raised `llm_graph_host_get_rows()` thread cap from 8 to 16 (`src/llama-graph.cpp`).
+- Added per-input and Engram phase timing under `LLAMA_DSV41_PROF_PREFILL=1` (`src/llama-graph.cpp`, `src/models/deepseek41.cpp`).
+
+### Measurements (`req_50k.json`, 41,565 tokens, `ub=16384`, `--ctx-checkpoints 0`, no DSpark, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1, DEPTH=2`)
+
+| Metric | Before | After | Delta |
+|---|---:|---:|---:|
+| `set_input[2]` (`dsv4` masks, 3 ubatches) | 1,565 ms | **1,026 ms** | **-539 ms (-34%)** |
+| `engram gather` (3 ubatches) | 534 ms | **455 ms** | **-79 ms (-15%)** |
+| Total `set_inputs` pause | 3,170 ms | **2,546 ms** | **-624 ms (-20%)** |
+| **41.5k Prefill** | 2,536.6 tok/s (16.39 s) | **2,609.2 tok/s (15.93 s)** | **+2.9% (2,968 tok/s steady-state)** |
+
+
 
 
 

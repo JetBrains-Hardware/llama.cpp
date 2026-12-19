@@ -363,6 +363,9 @@ private:
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
     if (!engram_ids.empty()) {
+        static const bool prof_pf = getenv("LLAMA_DSV41_PROF_PREFILL") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_PREFILL")) != 0;
+        const bool do_prof = prof_pf && ubatch->n_tokens > 32;
+        const int64_t t0 = do_prof ? ggml_time_us() : 0;
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
         mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
@@ -373,21 +376,35 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             model.engram_hash((int) e, *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
+        const int64_t t1 = do_prof ? ggml_time_us() : 0;
         if (model.can_prefetch.count(model.per_layer_tok_embd)) {
             llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
         }
+        const int64_t t2 = do_prof ? ggml_time_us() : 0;
+        double gather_ms = 0.0, upload_ms = 0.0;
         std::vector<float> rows;
         for (size_t e = 0; e < engram_ids.size(); ++e) {
             if (engram_ids[e]->buffer) {
                 if (engram_tab[e]) {
                     // host gather: same rows and conversion as the CPU GET_ROWS
+                    const int64_t tg0 = do_prof ? ggml_time_us() : 0;
                     rows.resize(ids[e].size()*engram_tab[e]->ne[0]);
                     llm_graph_host_get_rows(engram_tab[e], ids[e].data(), (int64_t) ids[e].size(), rows.data());
+                    const int64_t tg1 = do_prof ? ggml_time_us() : 0;
                     ggml_backend_tensor_set(engram_ids[e], rows.data(), 0, rows.size()*sizeof(float));
+                    if (do_prof) {
+                        const int64_t tg2 = ggml_time_us();
+                        gather_ms += (tg1 - tg0)/1000.0;
+                        upload_ms += (tg2 - tg1)/1000.0;
+                    }
                 } else {
                     ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
                 }
             }
+        }
+        if (do_prof) {
+            LLAMA_LOG_INFO("    engram(n=%u, ids=%zu): hash=%.1f ms prefetch=%.1f ms gather=%.1f ms upload=%.1f ms\n",
+                ubatch->n_tokens, all.size(), (t1 - t0)/1000.0, (t2 - t1)/1000.0, gather_ms, upload_ms);
         }
     }
 
