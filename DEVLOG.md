@@ -565,6 +565,12 @@ In the `use_kv_rows` / dense attention branch of `deepseek41.cpp:1120-1139`, `co
 - `req_50k.json` T1 (43.6k ctx, 146 tok): decode `36.80 -> 36.89 t/s` (`3,940 -> 3,931 ms`), prefill `1943.0 -> 1976.3 t/s` (`-379 ms`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.057666`, `mean_lp_diff=0.001928`.
 
+---
+
+## Commit 33: Update `PASSDOWN-decode.md` with Commit 32 results, Fix #2 plan, and full optimization backlog (`PASSDOWN-decode.md`)
+
+- Updated `PASSDOWN-decode.md` with Commit 32 (`be59d3734`) measurements, single-turn `run_t1_exp.sh` benchmark commands, Fix #2 (`fattn-mma-f16.cuh:90` `DKQ=512, DV=512, ncols=64` tuning + `V_is_K_view`) handoff, and full backlog of remaining potential optimizations (38x `k_all` concat, empty CPU-split overhead, dense `MUL_MAT` HBM3e utilization, empty `use_2p` Pass 2, and `dspark` IQ2 quant / variable-`k` graph capture / default `n_max`).
+
 
 
 
