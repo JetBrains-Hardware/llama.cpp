@@ -1546,6 +1546,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
+        if (moe_cache != nullptr && n_tokens <= 8 && il + 1 < n_layer) {
+            static const bool cpu_pf = std::getenv("LLAMA_MOE_CPU_PF") != nullptr && std::atoi(std::getenv("LLAMA_MOE_CPU_PF")) != 0;
+            if (cpu_pf) {
+                moe_cache->set_prefetch_act(il, cur);
+            }
+        }
+
         ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
         cb(logits, "ffn_moe_logits", il);
 

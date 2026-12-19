@@ -693,6 +693,25 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   4. Exact `LLAMA_MOE_CACHE_TRACE` Belady's MIN simulation at 1,842 slots (`11.99%` of 15,360 experts): `82.03%` hit rate vs `70.61%` live CRF-LRFU (`-39.0%` misses, `68.9 - 77.1 t/s` engine ceiling) on `req_32k` T1, and `68.63%` vs `56.67%` (`91.0%` compulsory cold-start misses) on `req_50k` T1.
 - **Parity:** Docs-only commit; no code modified (`64/64` parity unchanged from `7c6cf678c`).
 
+---
+
+## Commit 42: Add opt-in CPU cross-layer predictor with reserved prefetch slots (`src/llama-moe-cache.{h,cpp}`, `src/models/deepseek41.cpp`)
+
+- **Problem:** Existing GPU-side Horizon-B predictor (`LLAMA_DSV41_PREFETCH_EXP=1`) added `~2.5 ms/step` to the GPU critical path (`copy_wt` `22.17 -> 26.05 ms`, `44.92 -> 39.10 t/s`) and prefetched directly into the main LRU cache, polluting resident slots on wrong guesses.
+- **Changes:**
+  - Added opt-in (`LLAMA_MOE_CPU_PF=1`, default OFF) CPU-side cross-layer predictor (`cpu_predictor` in `src/llama-moe-cache.cpp`) inspired by Strata's `RouterLookahead`:
+    - Pre-scales `ffn_gate_inp[il+1]` by `ffn_norm[il+1] / ffn_norm[il]` once at load time and quantizes to per-row INT8 (`73.1 MiB` total for 39 layers -> fits 100% inside Ryzen 9 9950X3D's 96 MiB 3D V-Cache L3).
+    - Downloads post-`ffn_norm` `cur` (`80-120 KiB`) into pinned host memory (`act_pin`) alongside `sel` in `llama_moe_cache::copy()` (`deepseek41.cpp` registers `cur` via `set_prefetch_act(il, cur)` with zero extra GPU ops).
+    - Runs AVX-512 VNNI (`_mm512_dpbusd_epi32`) prediction on a dedicated background thread kicked after `dma.submit()` (`bg_wait = 0.00 ms`, `avg_pred = 474 us/layer`), flushing the Windows WDDM copy queue (`ggml_backend_flush`) on `d.queue`.
+  - Added dedicated non-evicting reserved prefetch slots (`pf_slots` / `promote_prefetched()` in `moe_cache_lru`): prefetched experts land in `P` reserved slots inside `g.banks[]`; confirmed hits at layer `il+1` promote via O(1) slot-index swap with the coldest main-cache victim (0 bytes copied), while wrong guesses are discarded with zero main-cache eviction.
+  - Supports `LLAMA_MOE_CPU_PF_MODE` (`1`=GPU VRAM reserved slots, `2`=CPU L3 `_mm_prefetch`, `3`=both), `_SLOTS`, `_MAX`, `_RANK`, `_VOTES`.
+- **Measurements (RTX 5090, single-turn T1, `dspark_exp_iq2xxs.gguf`, `18,418 MiB` cache, `--spec-draft-p-min 0.55`):**
+  - `req_32k.json` T1 (`r1 m2`, `SLOTS=2`, `cs=0.45`): hit rate `70.6% -> 76.3%` (`+5.7 pp`, `-5,047` misses, `84.2%` precision); `cpu_run` `37.82 -> 29.02 / 24.78 ms` (`n=100 / 150`); per-step `total` `66.01 -> 63.29 / 56.98 ms` (`-4.1%` / `-13.8%`), `copy_wt` `22.17 -> 28.14 / 26.88 ms`; wall `41.80 t/s` (`mean_acc=3.43` vs `3.70` due to 1 late greedy flip).
+  - `req_32k.json` T1 (`r2 m3`, `SLOTS=3`, `cs=0.45`): hit rate `78.4%` (`+7.8 pp`, `-7,418` misses, `74%` prec), `copy_wt=35.01 ms`, `cpu_run=27.93 ms`, `42.17 t/s`.
+  - `req_32k.json` T1 (`MODE=2` CPU L3 `_mm_prefetch` only): negative result (`43.17 t/s`, `cpu_run` `37.82 -> 39.82 ms`).
+  - `req_50k.json` T1 (`r1 m2`, `cs=0.45`): hit rate `56.7% -> 62.6%` (`+5.9 pp`, `-1,360` misses, `88.8%` prec), `29.65 -> 29.85 t/s` (`mean_acc=3.77`).
+- **Parity (`check_compact_parity.py`, `LLAMA_MOE_CPU_PF=1`):** `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.119404`, `mean_lp_diff=0.003712`.
+
 
 
 
