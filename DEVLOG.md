@@ -276,6 +276,27 @@ Per-op CUDA profiling at ~176k context (`ub=16384`) showed the top 3 GPU bottlen
   - `CUDA0` compute buffer: `13,168 MiB -> 12,935 MiB`.
   - Overall 441,521 tok: `191.41 s (2,306.7 tok/s)` -> **`184.32 s (2,395.4 tok/s)`** (**-7.1 s**; `3,632 tok/s` at 32k, `2,128` at 256k, `1,802` at 384k, `1,951` at 416k).
 
+---
+
+## Commit 13: cuBLAS FP16 Tensor Core GEMM + coalesced ReLU-W reduction for prefill `GGML_OP_LIGHTNING_INDEXER` (`ggml/src/ggml-cuda/lightning-indexer.cu`)
+
+### Problem
+Per-op CUDA profiling showed `LIGHTNING_INDEXER` was the #1 GPU bottleneck at long context (`31.5%` of total GPU time at 176k, scaling linearly to ~3.0–3.5 s/ubatch at 440k), achieving only ~74 TFLOPs on RTX 5090 because `lightning_indexer_kernel_mma` processed 1 token per block (`16x16` MMA loop) with shared-memory `qk_chunk` spill.
+
+### Changes
+- Added `ggml_cuda_lightning_indexer_cublas()` for prefill (`n_batch >= 32, n_head == 32, n_embd == 128, k->type == F16`, disable via `GGML_CUDA_LI_CUBLAS=0`):
+  - Chunks queries into `chunk_tok` tokens capped at `256 MiB` temporary `F16` buffer in `ctx.pool()`.
+  - Computes `K^T @ Q_f16 -> [n_kv, 32 * chunk_tok]` (`CUDA_R_16F`, `CUBLAS_COMPUTE_32F`) using cuBLAS Tensor Cores.
+  - Reduces the 32 heads with `ReLU(qk) * W + mask` in a single coalesced `li_cublas_reduce_kernel<32>` (stride-1 along `i_kv`, early `-INFINITY` mask skip).
+
+### Parity & Measurements
+- **Parity (`req_50k.json`, 41,565 tok, `-c 65536 -ub 16384`, greedy 64 tok):**
+  - `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.002995` (F16 output vs F32 accumulator tie-break).
+- **512k context prefill (`441,521` tokens, `-c 524288 -b 65536 -ub 16384`, `--ctx-checkpoints 0`):**
+  - Overall 441,521 tok: `184.32 s (2,395.4 tok/s)` -> **`167.10 s (2,642.2 tok/s)`** (**-17.2 s**; **2.47x faster** than the `411.9 s` baseline!).
+  - Per-ubatch curve: `3,677 tok/s` (32k) -> `2,714` (128k) -> `2,439` (192k) -> `2,354` (256k) -> `2,156` (320k) -> `2,051` (384k) -> **`2,320 tok/s` (416k)** (`compute` at 416k dropped from `8,626 ms` -> **`6,944 ms`**!).
+
+
 
 
 

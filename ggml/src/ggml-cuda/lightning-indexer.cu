@@ -5,6 +5,7 @@
 #include "mma.cuh"
 
 #include <atomic>
+#include <algorithm>
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -206,6 +207,121 @@ static __global__ void lightning_indexer_kernel_mma(
             dst_base[i_kv] = score_shared[i_kv_local] + lightning_indexer_mask(m_base, m_range, i_kv);
         }
     }
+}
+
+static __global__ void li_f32_to_f16_kernel(const float * __restrict__ src, half * __restrict__ dst, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __float2half(src[i]);
+    }
+}
+
+template <int N_HEAD>
+static __global__ void li_cublas_reduce_kernel(
+        const half  * __restrict__ qk,   // [n_kv, N_HEAD * n_tok] col-major (i_kv stride 1)
+        const float * __restrict__ W,    // [N_HEAD, n_tok] with stride nbw1
+        const char  * __restrict__ M,
+        const bool                 m_range,
+        float       * __restrict__ dst,  // [n_kv, n_tok] with stride nb1
+        const int64_t              n_kv,
+        const int64_t              n_tok,
+        const size_t               nb1,
+        const size_t               nbw1,
+        const size_t               nbm1) {
+    const int64_t i_kv  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t i_tok = blockIdx.y;
+    if (i_kv >= n_kv || i_tok >= n_tok) {
+        return;
+    }
+    const char * m_base = M + i_tok*nbm1;
+    const float mv = lightning_indexer_mask(m_base, m_range, (int) i_kv);
+    float * dst_base = (float *) ((char *) dst + i_tok*nb1);
+    if (mv == -INFINITY) {
+        dst_base[i_kv] = -INFINITY;
+        return;
+    }
+    const float * w_base = (const float *) ((const char *) W + i_tok*nbw1);
+    const half  * qk_col = qk + (i_tok * N_HEAD) * n_kv + i_kv;
+    float sum = 0.0f;
+#pragma unroll
+    for (int h = 0; h < N_HEAD; ++h) {
+        const float v = __half2float(qk_col[h * n_kv]);
+        sum += (v > 0.0f ? v : 0.0f) * w_base[h];
+    }
+    dst_base[i_kv] = sum + mv;
+}
+
+static bool ggml_cuda_lightning_indexer_cublas(
+        ggml_backend_cuda_context & ctx,
+        const float * q_d, const char * k_d, const float * w_d, const char * m_d, const bool m_range, float * dst_d,
+        const int n_embd, const int n_head, const int n_batch, const int n_stream, const int n_kv,
+        const size_t nb1, const size_t nb3,
+        const size_t nbq1, const size_t nbq2, const size_t nbq3,
+        const size_t nbk2, const size_t nbk3,
+        const size_t nbw1, const size_t nbw3,
+        const size_t nbm1, const size_t nbm3,
+        const int64_t nem3) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_LI_CUBLAS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled || n_batch < 32 || n_head != 32 || n_embd != 128) {
+        return false;
+    }
+    if (nbq1 != (size_t) n_embd * sizeof(float) || nbq2 != (size_t) n_head * n_embd * sizeof(float)) {
+        return false;
+    }
+    if (nbk2 % sizeof(half) != 0) {
+        return false;
+    }
+
+    // Cap temporary QK buffer at 256 MiB (e.g., at n_kv=262k: 16 tokens -> 512 GEMM cols -> ~300 TFLOPs on RTX 5090)
+    const int64_t max_bytes = INT64_C(256) * 1024 * 1024;
+    const int64_t bytes_per_tok = (int64_t) n_kv * n_head * sizeof(half);
+    const int64_t chunk_tok = std::max<int64_t>(1, std::min<int64_t>(n_batch, std::min<int64_t>(64, max_bytes / std::max<int64_t>(1, bytes_per_tok))));
+
+    ggml_cuda_pool_alloc<half> q_f16_buf(ctx.pool(), (size_t) n_embd * n_head * chunk_tok);
+    ggml_cuda_pool_alloc<half> qk_buf(ctx.pool(),    (size_t) n_kv   * n_head * chunk_tok);
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    const int   ldk   = (int) (nbk2 / sizeof(half));
+    cublasHandle_t handle = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(handle, ctx.stream()));
+
+    for (int i_stream = 0; i_stream < n_stream; ++i_stream) {
+        const half * k_s = (const half *) (k_d + i_stream * nbk3);
+        const char * m_s = m_d + (i_stream % nem3) * nbm3;
+        for (int t0 = 0; t0 < n_batch; t0 += (int) chunk_tok) {
+            const int nt = std::min<int>((int) chunk_tok, n_batch - t0);
+            const float * q_t = (const float *) ((const char *) q_d + i_stream * nbq3 + (size_t) t0 * nbq2);
+            const int64_t n_q_elems = (int64_t) n_embd * n_head * nt;
+            const int blk_q = 256;
+            li_f32_to_f16_kernel<<<(int) ((n_q_elems + blk_q - 1) / blk_q), blk_q, 0, ctx.stream()>>>(q_t, q_f16_buf.ptr, n_q_elems);
+
+            // C = K^T * Q_f16 -> [n_kv, n_head * nt] col-major F16 (i_kv stride 1)
+            CUBLAS_CHECK(cublasGemmEx(
+                handle,
+                CUBLAS_OP_T, CUBLAS_OP_N,
+                n_kv, n_head * nt, n_embd,
+                &alpha,
+                k_s,           CUDA_R_16F, ldk,
+                q_f16_buf.ptr, CUDA_R_16F, n_embd,
+                &beta,
+                qk_buf.ptr,    CUDA_R_16F, n_kv,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+            const float * w_t   = (const float *) ((const char *) w_d + i_stream * nbw3 + (size_t) t0 * nbw1);
+            const char  * m_t   = m_s + (size_t) t0 * nbm1;
+            float       * dst_t = (float *) ((char *) dst_d + i_stream * nb3 + (size_t) t0 * nb1);
+
+            const int blk_r = 256;
+            dim3 grid_r((int) ((n_kv + blk_r - 1) / blk_r), nt, 1);
+            li_cublas_reduce_kernel<32><<<grid_r, blk_r, 0, ctx.stream()>>>(
+                qk_buf.ptr, w_t, m_t, m_range, dst_t, n_kv, nt, nb1, nbw1, nbm1);
+        }
+    }
+    return true;
 }
 
 // TODO there is one ugly assumption used in this kernel - that WARP_SIZE is equal to 32
@@ -816,6 +932,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 32) {
+        if (k->type == GGML_TYPE_F16 && k_ids == nullptr &&
+                ggml_cuda_lightning_indexer_cublas(ctx, q_d, k_d, w_d, (const char *) m_d, m_range, dst_d,
+                    n_embd, n_head, n_batch, n_stream, n_kv,
+                    nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3)) {
+            return;
+        }
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 64;
             constexpr int WARPS_PER_BLOCK  = 4;
