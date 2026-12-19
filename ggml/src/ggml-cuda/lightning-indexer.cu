@@ -218,37 +218,98 @@ static __global__ void li_f32_to_f16_kernel(const float * __restrict__ src, half
 
 template <int N_HEAD>
 static __global__ void li_cublas_reduce_kernel(
-        const half  * __restrict__ qk,   // [n_kv, N_HEAD * n_tok] col-major (i_kv stride 1)
+        const half  * __restrict__ qk,   // [nk, N_HEAD * n_tok] col-major (i_local stride 1)
         const float * __restrict__ W,    // [N_HEAD, n_tok] with stride nbw1
         const char  * __restrict__ M,
         const bool                 m_range,
         float       * __restrict__ dst,  // [n_kv, n_tok] with stride nb1
-        const int64_t              n_kv,
+        const int64_t              k0,
+        const int64_t              nk,
         const int64_t              n_tok,
         const size_t               nb1,
         const size_t               nbw1,
         const size_t               nbm1) {
-    const int64_t i_kv  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t i_tok = blockIdx.y;
-    if (i_kv >= n_kv || i_tok >= n_tok) {
+    if (i_tok >= n_tok) {
         return;
     }
-    const char * m_base = M + i_tok*nbm1;
-    const float mv = lightning_indexer_mask(m_base, m_range, (int) i_kv);
-    float * dst_base = (float *) ((char *) dst + i_tok*nb1);
-    if (mv == -INFINITY) {
-        dst_base[i_kv] = -INFINITY;
+
+    __shared__ float sw[N_HEAD];
+    if (threadIdx.x < N_HEAD) {
+        const float * w_base = (const float *) ((const char *) W + i_tok*nbw1);
+        sw[threadIdx.x] = w_base[threadIdx.x];
+    }
+    __syncthreads();
+
+    const int64_t i_loc0 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (i_loc0 >= nk) {
         return;
     }
-    const float * w_base = (const float *) ((const char *) W + i_tok*nbw1);
-    const half  * qk_col = qk + (i_tok * N_HEAD) * n_kv + i_kv;
-    float sum = 0.0f;
+
+    const int64_t i_kv0    = k0 + i_loc0;
+    const char  * m_base   = M + i_tok*nbm1;
+    float       * dst_base = (float *) ((char *) dst + i_tok*nb1);
+    const bool    has_pair = (i_loc0 + 1 < nk);
+
+    float mv0, mv1;
+    if (m_range) {
+        const int32_t * rr = (const int32_t *) m_base;
+        const int32_t r_lo = rr[0];
+        const int32_t r_hi = rr[1];
+        mv0 = (i_kv0 >= r_lo && i_kv0 < r_hi) ? 0.0f : -INFINITY;
+        mv1 = (has_pair && (i_kv0 + 1) >= r_lo && (i_kv0 + 1) < r_hi) ? 0.0f : -INFINITY;
+    } else {
+        mv0 = lightning_indexer_mask(m_base, false, (int) i_kv0);
+        mv1 = has_pair ? lightning_indexer_mask(m_base, false, (int) (i_kv0 + 1)) : -INFINITY;
+    }
+
+    if (mv0 == -INFINITY && mv1 == -INFINITY) {
+        dst_base[i_kv0] = -INFINITY;
+        if (has_pair) {
+            dst_base[i_kv0 + 1] = -INFINITY;
+        }
+        return;
+    }
+
+    const half * qk_col = qk + (i_tok * N_HEAD) * nk + i_loc0;
+    if (has_pair && ((nk & 1) == 0)) {
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
 #pragma unroll
-    for (int h = 0; h < N_HEAD; ++h) {
-        const float v = __half2float(qk_col[h * n_kv]);
-        sum += (v > 0.0f ? v : 0.0f) * w_base[h];
+        for (int h = 0; h < N_HEAD; ++h) {
+            const float2 v = __half22float2(*(const half2 *) (qk_col + h * nk));
+            const float  w = sw[h];
+            sum0 += (v.x > 0.0f ? v.x : 0.0f) * w;
+            sum1 += (v.y > 0.0f ? v.y : 0.0f) * w;
+        }
+        dst_base[i_kv0]     = (mv0 == -INFINITY) ? -INFINITY : (sum0 + mv0);
+        dst_base[i_kv0 + 1] = (mv1 == -INFINITY) ? -INFINITY : (sum1 + mv1);
+    } else {
+        if (mv0 == -INFINITY) {
+            dst_base[i_kv0] = -INFINITY;
+        } else {
+            float sum0 = 0.0f;
+#pragma unroll
+            for (int h = 0; h < N_HEAD; ++h) {
+                const float v = __half2float(qk_col[h * nk]);
+                sum0 += (v > 0.0f ? v : 0.0f) * sw[h];
+            }
+            dst_base[i_kv0] = sum0 + mv0;
+        }
+        if (has_pair) {
+            if (mv1 == -INFINITY) {
+                dst_base[i_kv0 + 1] = -INFINITY;
+            } else {
+                float sum1 = 0.0f;
+#pragma unroll
+                for (int h = 0; h < N_HEAD; ++h) {
+                    const float v = __half2float(qk_col[h * nk + 1]);
+                    sum1 += (v > 0.0f ? v : 0.0f) * sw[h];
+                }
+                dst_base[i_kv0 + 1] = sum1 + mv1;
+            }
+        }
     }
-    dst_base[i_kv] = sum + mv;
 }
 
 static bool ggml_cuda_lightning_indexer_cublas(
@@ -265,6 +326,26 @@ static bool ggml_cuda_lightning_indexer_cublas(
         const char * e = getenv("GGML_CUDA_LI_CUBLAS");
         return e == nullptr || atoi(e) != 0;
     }();
+    static const bool fp16_acc = [] {
+        const char * e = getenv("GGML_CUDA_LI_FP16_ACC");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static const int64_t kv_tile_env = [] {
+        const char * e = getenv("GGML_CUDA_LI_KV_TILE");
+        if (e == nullptr || e[0] == '\0') {
+            return INT64_C(8192);
+        }
+        const int v = atoi(e);
+        return v >= 256 ? (int64_t) v : INT64_C(8192);
+    }();
+    static const int64_t chunk_tok_env = [] {
+        const char * e = getenv("GGML_CUDA_LI_CHUNK_TOK");
+        if (e == nullptr || e[0] == '\0') {
+            return INT64_C(128);
+        }
+        const int v = atoi(e);
+        return v >= 1 ? (int64_t) v : INT64_C(128);
+    }();
     if (!enabled || n_batch < 32 || n_head != 32 || n_embd != 128) {
         return false;
     }
@@ -275,17 +356,19 @@ static bool ggml_cuda_lightning_indexer_cublas(
         return false;
     }
 
-    // Cap temporary QK buffer at 256 MiB (e.g., at n_kv=262k: 16 tokens -> 512 GEMM cols -> ~300 TFLOPs on RTX 5090)
-    const int64_t max_bytes = INT64_C(256) * 1024 * 1024;
-    const int64_t bytes_per_tok = (int64_t) n_kv * n_head * sizeof(half);
-    const int64_t chunk_tok = std::max<int64_t>(1, std::min<int64_t>(n_batch, std::min<int64_t>(64, max_bytes / std::max<int64_t>(1, bytes_per_tok))));
+    // 2D tile over (chunk_tok, kv_tile) so K_tile + Q_tile + qk_buf (default 8192 x 4096 x 2B = 64 MiB)
+    // stays resident in L2 cache between cublasGemmEx and li_cublas_reduce_kernel while keeping GEMM N large.
+    const int64_t chunk_tok = std::min<int64_t>(n_batch, chunk_tok_env);
+    const int64_t kv_tile   = std::min<int64_t>(n_kv, kv_tile_env);
 
-    ggml_cuda_pool_alloc<half> q_f16_buf(ctx.pool(), (size_t) n_embd * n_head * chunk_tok);
-    ggml_cuda_pool_alloc<half> qk_buf(ctx.pool(),    (size_t) n_kv   * n_head * chunk_tok);
+    ggml_cuda_pool_alloc<half> q_f16_buf(ctx.pool(), (size_t) n_embd  * n_head * chunk_tok);
+    ggml_cuda_pool_alloc<half> qk_buf(ctx.pool(),    (size_t) kv_tile * n_head * chunk_tok);
 
-    const float alpha = 1.0f;
-    const float beta  = 0.0f;
-    const int   ldk   = (int) (nbk2 / sizeof(half));
+    const float alpha_f = 1.0f;
+    const float beta_f  = 0.0f;
+    const half  alpha_h = __float2half(1.0f);
+    const half  beta_h  = __float2half(0.0f);
+    const int   ldk     = (int) (nbk2 / sizeof(half));
     cublasHandle_t handle = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(handle, ctx.stream()));
 
@@ -299,26 +382,33 @@ static bool ggml_cuda_lightning_indexer_cublas(
             const int blk_q = 256;
             li_f32_to_f16_kernel<<<(int) ((n_q_elems + blk_q - 1) / blk_q), blk_q, 0, ctx.stream()>>>(q_t, q_f16_buf.ptr, n_q_elems);
 
-            // C = K^T * Q_f16 -> [n_kv, n_head * nt] col-major F16 (i_kv stride 1)
-            CUBLAS_CHECK(cublasGemmEx(
-                handle,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                n_kv, n_head * nt, n_embd,
-                &alpha,
-                k_s,           CUDA_R_16F, ldk,
-                q_f16_buf.ptr, CUDA_R_16F, n_embd,
-                &beta,
-                qk_buf.ptr,    CUDA_R_16F, n_kv,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-
             const float * w_t   = (const float *) ((const char *) w_d + i_stream * nbw3 + (size_t) t0 * nbw1);
             const char  * m_t   = m_s + (size_t) t0 * nbm1;
             float       * dst_t = (float *) ((char *) dst_d + i_stream * nb3 + (size_t) t0 * nb1);
 
-            const int blk_r = 256;
-            dim3 grid_r((int) ((n_kv + blk_r - 1) / blk_r), nt, 1);
-            li_cublas_reduce_kernel<32><<<grid_r, blk_r, 0, ctx.stream()>>>(
-                qk_buf.ptr, w_t, m_t, m_range, dst_t, n_kv, nt, nb1, nbw1, nbm1);
+            for (int k0 = 0; k0 < n_kv; k0 += (int) kv_tile) {
+                const int nk = std::min<int>((int) kv_tile, n_kv - k0);
+                const half * k_tile = k_s + (size_t) k0 * ldk;
+
+                // C = K_tile^T * Q_f16 -> [nk, n_head * nt] col-major F16 (i_local stride 1)
+                CUBLAS_CHECK(cublasGemmEx(
+                    handle,
+                    CUBLAS_OP_T, CUBLAS_OP_N,
+                    nk, n_head * nt, n_embd,
+                    fp16_acc ? (const void *) &alpha_h : (const void *) &alpha_f,
+                    k_tile,        CUDA_R_16F, ldk,
+                    q_f16_buf.ptr, CUDA_R_16F, n_embd,
+                    fp16_acc ? (const void *) &beta_h  : (const void *) &beta_f,
+                    qk_buf.ptr,    CUDA_R_16F, nk,
+                    fp16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                const int blk_r = 256;
+                const int64_t nk_pairs = (nk + 1) / 2;
+                dim3 grid_r((int) ((nk_pairs + blk_r - 1) / blk_r), nt, 1);
+                li_cublas_reduce_kernel<32><<<grid_r, blk_r, 0, ctx.stream()>>>(
+                    qk_buf.ptr, w_t, m_t, m_range, dst_t, k0, nk, nt, nb1, nbw1, nbm1);
+            }
         }
     }
     return true;

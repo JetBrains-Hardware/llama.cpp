@@ -327,6 +327,29 @@ Even after `ggml_top_k_mask_range_prefix` (Commit 12), the 38 compressed attenti
   - Overall 441,521 tok: `167.10 s (2,642.2 tok/s)` -> **`150.76 s (2,928.6 tok/s)`** (**-16.34 s / +10.8%**, **2.73x faster** than the `411.9 s` baseline!).
   - 416k ubatch `compute`: `6,944 ms (2,320 tok/s)` -> **`6,058 ms (2,657 tok/s)`** (**-886 ms/ubatch**).
 
+---
+
+## Commit 16: 2D L2-tiled `ggml_cuda_lightning_indexer_cublas` + `CUBLAS_COMPUTE_16F` + `half2` reduce (`ggml/src/ggml-cuda/lightning-indexer.cu`)
+
+### Problem
+In Commit 13, `ggml_cuda_lightning_indexer_cublas` chunked only over `t0` with `qk_buf` up to `256 MiB` (`[n_kv, 32 * chunk_tok]`), which exceeded RTX 5090's 96 MiB L2 cache and forced a full HBM round-trip on `qk_buf` (~460 GB/layer at 440k) plus repeated HBM reads of `K`. As a result, `CUBLAS_COMPUTE_16F` alone was HBM-bound (`151.03 s` at `max_mib=256`, `150.33 s` at `max_mib=64`). Note: trimming trailing masked-out keys (`max_hi < n_kv`) on the host would require a `cudaStreamSynchronize` on `m_d` for only ~1.8–3.6% of keys across a 441.5k prefill, while `li_cublas_reduce_kernel` already early-exits masked pairs without reading `qk_buf`.
+
+### Changes
+- Refactored `ggml_cuda_lightning_indexer_cublas` into a 2D `(t0, k0)` tile loop (`GGML_CUDA_LI_KV_TILE=8192`, `GGML_CUDA_LI_CHUNK_TOK=128` -> `qk_buf = 64 MiB`, `K_tile = 2 MiB`, `Q_tile = 1 MiB`) so `qk_buf` stays L2-resident between `cublasGemmEx` and `li_cublas_reduce_kernel` while keeping GEMM `N = 4096` for peak Tensor Core utilization and reducing `K` HBM reads by ~16x.
+- Enabled `CUBLAS_COMPUTE_16F` (419 TFLOPs on RTX 5090; disable via `GGML_CUDA_LI_FP16_ACC=0` -> `CUBLAS_COMPUTE_32F`).
+- Vectorized `li_cublas_reduce_kernel<32>` to cache `W[0..31]` in `__shared__ float sw[32]` and process `i_kv` in `half2` pairs with fast `m_range` `[lo, hi)` early exit.
+
+### Parity & Measurements
+- **Parity (`req_50k.json`, 41,565 tok, `-c 65536 -ub 16384`, greedy 64 tok):**
+  - **`3,223.5 tok/s`** (`12.89 s`) | `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745` (no FP16 overflow).
+- **Per-op `GGML_CUDA_PROF_OPS=1` at ~170k (`5x req_50k`, `gpu_sum = 4,595.5 ms`):**
+  - `LIGHTNING_INDEXER`: `835.0 ms (17.4%)` -> `723.0 ms` (`32F` + 2D tile) -> **`627.6 ms (13.7%)`** (`16F` + 2D tile, **-24.8%**).
+  - Updated top ops: `FLASH_ATTN_EXT` 28.8% (`1,325 ms`), `MUL_MAT_ID` 25.7% (`1,183 ms`), `LIGHTNING_INDEXER` 13.7% (`628 ms`), `MUL_MAT` 13.6% (`626 ms`), `TOP_K` 5.1% (`236 ms`), `DSV4_HC_POST` 3.3% (`153 ms`), `CONT` 2.3% (`108 ms`), `RMS_NORM` 2.1% (`99 ms`).
+- **512k context prefill (`441,521` tokens, `-c 524288 -b 65536 -ub 16384`, `--ctx-checkpoints 0`):**
+  - Overall 441,521 tok: `150.76 s (2,928.6 tok/s)` -> **`145.77 s (3,028.9 tok/s)`** (**-4.99 s / +3.4%**, **-21.33 s / +14.6%** over `08d453c66`, **2.83x faster** than the `411.9 s` baseline!).
+  - Late ubatches: 384k `6,875 ms -> 6,307 ms` (**-568 ms**), 416k `6,058 ms -> 5,827 ms (2,758 tok/s)`, 441.5k `7,192 ms -> 6,629 ms` (**-563 ms**).
+
+
 
 
 
