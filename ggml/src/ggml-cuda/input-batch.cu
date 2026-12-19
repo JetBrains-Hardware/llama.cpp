@@ -5,8 +5,8 @@
 #include <unordered_map>
 
 // one staging half holds the segment table followed by the data of every segment, 16-byte aligned
-static constexpr size_t   INPUT_BATCH_HALF     = 256*1024;
-static constexpr size_t   INPUT_BATCH_MAX_SIZE = 64*1024; // largest single input that is batched
+static constexpr size_t   INPUT_BATCH_HALF     = 2*1024*1024;
+static constexpr size_t   INPUT_BATCH_MAX_SIZE = 1024*1024; // largest single input that is batched
 static constexpr int      INPUT_BATCH_MAX_SEGS = 64;
 
 struct ggml_cuda_input_seg {
@@ -90,7 +90,7 @@ bool ggml_cuda_input_batch_set(ggml_backend_cuda_context & ctx, int n, ggml_tens
         return e == nullptr || atoi(e) != 0;
 #endif
     }();
-    if (!enabled || n < 2 || n > INPUT_BATCH_MAX_SEGS) {
+    if (!enabled || n < 1 || n > INPUT_BATCH_MAX_SEGS) {
         return false;
     }
 
@@ -121,19 +121,25 @@ bool ggml_cuda_input_batch_set(ggml_backend_cuda_context & ctx, int n, ggml_tens
     CUDA_CHECK(cudaEventSynchronize(st->ev[h]));
 
     char * hb = st->host[h];
-    ggml_cuda_input_seg * segs = (ggml_cuda_input_seg *) hb;
-    size_t off = table;
-    for (int i = 0; i < n; ++i) {
-        segs[i] = { (char *) tensors[i]->data, (uint32_t) off, (uint32_t) sizes[i] };
-        memcpy(hb + off, data[i], sizes[i]);
-        off += GGML_PAD(sizes[i], 16);
-    }
-
     cudaStream_t stream = ctx.stream();
-    CUDA_CHECK(cudaMemcpyAsync(st->dev[h], hb, off, cudaMemcpyHostToDevice, stream));
-    k_input_scatter<<<n, 256, 0, stream>>>(st->dev[h], (const ggml_cuda_input_seg *) st->dev[h]);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaEventRecord(st->ev[h], stream));
+    if (n == 1) {
+        memcpy(hb, data[0], sizes[0]);
+        CUDA_CHECK(cudaMemcpyAsync(tensors[0]->data, hb, sizes[0], cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(st->ev[h], stream));
+    } else {
+        ggml_cuda_input_seg * segs = (ggml_cuda_input_seg *) hb;
+        size_t off = table;
+        for (int i = 0; i < n; ++i) {
+            segs[i] = { (char *) tensors[i]->data, (uint32_t) off, (uint32_t) sizes[i] };
+            memcpy(hb + off, data[i], sizes[i]);
+            off += GGML_PAD(sizes[i], 16);
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(st->dev[h], hb, off, cudaMemcpyHostToDevice, stream));
+        k_input_scatter<<<n, 256, 0, stream>>>(st->dev[h], (const ggml_cuda_input_seg *) st->dev[h]);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(st->ev[h], stream));
+    }
 
     static const bool stats = getenv("GGML_CUDA_INPUT_BATCH_STATS") != nullptr;
     static uint64_t n_batches = 0, n_inputs = 0;

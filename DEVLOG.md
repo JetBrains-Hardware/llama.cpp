@@ -389,6 +389,23 @@ Measured next-layer expert router prediction across 150 5-token verify steps (`n
 - `PREFETCH_EXP=1` (`K=6, min_votes=1, max=12`, `cpu_share=0.35`): T2 `25.18 t/s` (`133.4 ms/step`, `hit=83.0%`, `2,797 MiB/step` — false positives + stealing CPU-share misses nearly doubled PCIe traffic).
 - Control (`PREFETCH_EXP=0`, `cpu_share=0.00`): T2 `31.59 t/s` (`110.6 ms/step` verify, `hit=70.5%`, `2,269 MiB/step` = `39.9 ms` PCIe floor -> ~71 ms/step non-PCIe overhead).
 
+---
+
+## Commit 19: Eliminate decode `host_sync` stalls via `n >= 1`, `1 MiB` pinned input batching (`ggml/src/ggml-cuda/input-batch.cu`, `ggml/src/ggml-backend.cpp`)
+
+### Problem
+Decode profiling showed `host_sync = 16.97-20.61 ms/step` (and `41.21 ms/step` in T1) inside `ggml_backend_sched_compute_splits()` because `ggml_cuda_input_batch_set()` rejected `n < 2` and `size > 64 KiB`. In 5-token decode, each layer's CPU expert output (`ffn_moe_out_cpu`, `n == 1`) and `attn_inp_kq_mask` (`436 KiB`) fell back to pageable `set_tensor_async` + `ggml_backend_synchronize(CUDA0)` 40x/step.
+
+### Changes
+- `ggml/src/ggml-cuda/input-batch.cu`: Raised `INPUT_BATCH_MAX_SIZE` to `1 MiB` and `INPUT_BATCH_HALF` to `2 MiB`; allowed `n >= 1` with a direct pinned `cudaMemcpyAsync` fast path for `n == 1` (no `st->dev` copy or scatter kernel).
+- `ggml/src/ggml-backend.cpp`: Lowered `set_tensors_async` batch threshold from `n_batch >= 2` to `n_batch >= 1`.
+
+### Measurements (`req_50k.json`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache)
+- `host_sync`: `18.92 ms/step` (T2 avg) / `41.21 ms/step` (T1) -> **`0.00 ms/step`**.
+- `cpu_share=0.35`: T1 `28.54 -> 29.72 t/s` (`+1.18 t/s`, `-5.89 ms/step`), T2 `33.77 -> 34.17-34.38 t/s` (`79.84 -> 78.39 ms/step` verify).
+- `cpu_share` sweep with `host_sync=0`: `0.00` (`83.07 ms`, `31.88 t/s`), `0.20` (`82.47 ms`, `32.68 t/s`), `0.25` (`79.05 ms`, `32.71 t/s`), `0.35` (`78.39 ms`, `34.17 t/s`), **`0.45` (`75.34 ms`, T1 `30.31 t/s`, T2 `34.38 t/s`)**, `0.55` (`75.80 ms`, `32.32 t/s`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.001745`.
+
 
 
 

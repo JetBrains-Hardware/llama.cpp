@@ -3319,10 +3319,10 @@ static bool ggml_backend_sched_copy_split_inputs(ggml_backend_sched_t sched, str
             batch_size[n_batch] = ggml_nbytes(input);
             n_batch++;
         }
-        if (n_batch >= 2 && !set_tensors_async(split_backend, n_batch, batch_dst, batch_data, batch_size)) {
+        if (n_batch >= 1 && !set_tensors_async(split_backend, n_batch, batch_dst, batch_data, batch_size)) {
             n_batch = 0;
         }
-        if (n_batch < 2) {
+        if (n_batch < 1) {
             n_batch = 0;
         }
     }
