@@ -385,6 +385,12 @@ private:
     bool moe_prefill_borrow        = false;
     bool moe_prefill_borrow_active = false;
 
+    struct {
+        std::vector<llama_token> tokens;
+        std::vector<llama_pos>   pos;
+        std::vector<llama_token> prev_prefix;
+    } dsv41_next_engram;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 

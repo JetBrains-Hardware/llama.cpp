@@ -7,8 +7,10 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
@@ -227,6 +229,139 @@ std::unique_ptr<llm_graph_context> llama_model_deepseek41::build_arch_graph(cons
     return std::make_unique<graph>(params);
 }
 
+namespace {
+
+struct dsv41_engram_bg_state {
+    std::mutex mutex;
+    std::thread worker;
+    bool ready = false;
+    uint64_t key = 0;
+    std::vector<std::vector<float>> rows;
+
+    ~dsv41_engram_bg_state() {
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+static dsv41_engram_bg_state & dsv41_engram_bg() {
+    static dsv41_engram_bg_state st;
+    return st;
+}
+
+static uint64_t dsv41_engram_key(
+        const llama_model * model,
+        int64_t n_tokens,
+        const llama_token * tokens,
+        const llama_pos   * pos,
+        const std::vector<llama_token> & prev) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix((uint64_t) (uintptr_t) model);
+    mix((uint64_t) n_tokens);
+    mix((uint64_t) prev.size());
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        mix((uint64_t) (uint32_t) tokens[i]);
+        mix((uint64_t) (uint32_t) pos[i]);
+    }
+    for (llama_token t : prev) {
+        mix((uint64_t) (uint32_t) t);
+    }
+    return h;
+}
+
+} // namespace
+
+void llama_dsv41_engram_bg_wait() {
+    auto & st = dsv41_engram_bg();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.worker.joinable()) {
+        st.worker.join();
+    }
+}
+
+void llama_dsv41_engram_bg_start(
+        const llama_model & model_base,
+        std::vector<llama_token> tokens,
+        std::vector<llama_pos>   pos,
+        std::vector<llama_token> prev_prefix) {
+    static const bool enabled = getenv("LLAMA_DSV41_ENGRAM_ASYNC") == nullptr || atoi(getenv("LLAMA_DSV41_ENGRAM_ASYNC")) != 0;
+    if (!enabled || tokens.empty() || tokens.size() != pos.size()) {
+        return;
+    }
+    const auto * model = dynamic_cast<const llama_model_deepseek41 *>(&model_base);
+    if (!model || !model->per_layer_tok_embd || model->hparams.ple_n_heads == 0) {
+        return;
+    }
+
+    auto & st = dsv41_engram_bg();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.worker.joinable()) {
+        st.worker.join();
+    }
+    st.ready = false;
+    st.key   = 0;
+
+    size_t n_engram = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        if (model->engram_index((int) il) >= 0) {
+            n_engram++;
+        }
+    }
+    if (n_engram == 0) {
+        return;
+    }
+
+    st.worker = std::thread([model, n_engram, tokens = std::move(tokens), pos = std::move(pos), prev_prefix = std::move(prev_prefix)]() mutable {
+        auto & st = dsv41_engram_bg();
+        const int64_t n_tokens = (int64_t) tokens.size();
+        const int64_t n_prev   = model->hparams.ple_ngram_size - 1;
+        std::vector<llama_token> prev((size_t) n_tokens * (size_t) n_prev, LLAMA_TOKEN_NULL);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            for (int64_t s = 1; s <= n_prev; ++s) {
+                const int64_t src_idx = i - s;
+                llama_token t = LLAMA_TOKEN_NULL;
+                if (src_idx >= 0) {
+                    t = tokens[(size_t) src_idx];
+                } else {
+                    const int64_t p_idx = (int64_t) prev_prefix.size() + src_idx;
+                    if (p_idx >= 0 && p_idx < (int64_t) prev_prefix.size()) {
+                        t = prev_prefix[(size_t) p_idx];
+                    }
+                }
+                prev[(size_t) (i * n_prev + (n_prev - s))] = t;
+            }
+        }
+
+        llama_ubatch ub = {};
+        ub.n_tokens = (uint32_t) n_tokens;
+        ub.token    = tokens.data();
+        ub.pos      = pos.data();
+
+        std::vector<std::vector<int32_t>> ids(n_engram);
+        std::vector<int32_t> all;
+        all.reserve(n_engram * (size_t) n_tokens * (size_t) model->hparams.ple_n_heads);
+        for (size_t e = 0; e < n_engram; ++e) {
+            model->engram_hash((int) e, ub, prev, ids[e]);
+            all.insert(all.end(), ids[e].begin(), ids[e].end());
+        }
+        if (model->can_prefetch.count(model->per_layer_tok_embd)) {
+            llama_prefetch_rows(model->per_layer_tok_embd, all.data(), all.size());
+        }
+        st.rows.resize(n_engram);
+        for (size_t e = 0; e < n_engram; ++e) {
+            st.rows[e].resize(ids[e].size() * (size_t) model->per_layer_tok_embd->ne[0]);
+            llm_graph_host_get_rows(model->per_layer_tok_embd, ids[e].data(), (int64_t) ids[e].size(), st.rows[e].data());
+        }
+        st.key   = dsv41_engram_key(model, n_tokens, tokens.data(), pos.data(), prev);
+        st.ready = true;
+    });
+}
+
 // Engram n-gram hash (engram.py NgramHashState.forward)
 int llama_model_deepseek41::engram_index(int il) const {
     if (hparams.ple_n_heads == 0 || !hparams.is_ple(il)) {
@@ -369,42 +504,70 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
         mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
-        // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
-        std::vector<std::vector<int32_t>> ids(engram_ids.size());
-        std::vector<int32_t> all;
-        for (size_t e = 0; e < engram_ids.size(); ++e) {
-            model.engram_hash((int) e, *ubatch, prev, ids[e]);
-            all.insert(all.end(), ids[e].begin(), ids[e].end());
-        }
-        const int64_t t1 = do_prof ? ggml_time_us() : 0;
-        if (model.can_prefetch.count(model.per_layer_tok_embd)) {
-            llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
-        }
-        const int64_t t2 = do_prof ? ggml_time_us() : 0;
-        double gather_ms = 0.0, upload_ms = 0.0;
-        std::vector<float> rows;
-        for (size_t e = 0; e < engram_ids.size(); ++e) {
-            if (engram_ids[e]->buffer) {
-                if (engram_tab[e]) {
-                    // host gather: same rows and conversion as the CPU GET_ROWS
-                    const int64_t tg0 = do_prof ? ggml_time_us() : 0;
-                    rows.resize(ids[e].size()*engram_tab[e]->ne[0]);
-                    llm_graph_host_get_rows(engram_tab[e], ids[e].data(), (int64_t) ids[e].size(), rows.data());
-                    const int64_t tg1 = do_prof ? ggml_time_us() : 0;
-                    ggml_backend_tensor_set(engram_ids[e], rows.data(), 0, rows.size()*sizeof(float));
-                    if (do_prof) {
-                        const int64_t tg2 = ggml_time_us();
-                        gather_ms += (tg1 - tg0)/1000.0;
-                        upload_ms += (tg2 - tg1)/1000.0;
+
+        // Check if background pre-gather for this exact ubatch is already complete
+        bool bg_hit = false;
+        if (ubatch->token && !ubatch->is_mixed() && engram_tab[0] != nullptr) {
+            llama_dsv41_engram_bg_wait();
+            auto & st = dsv41_engram_bg();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            if (st.ready && st.rows.size() == engram_ids.size()) {
+                const uint64_t want = dsv41_engram_key(&model, ubatch->n_tokens, ubatch->token, ubatch->pos, prev);
+                if (st.key == want) {
+                    const int64_t t_up0 = do_prof ? ggml_time_us() : 0;
+                    for (size_t e = 0; e < engram_ids.size(); ++e) {
+                        if (engram_ids[e]->buffer && engram_tab[e]) {
+                            ggml_backend_tensor_set(engram_ids[e], st.rows[e].data(), 0, st.rows[e].size()*sizeof(float));
+                        }
                     }
-                } else {
-                    ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
+                    st.ready = false;
+                    bg_hit = true;
+                    if (do_prof) {
+                        const int64_t t_up1 = ggml_time_us();
+                        LLAMA_LOG_INFO("    engram(n=%u, bg_hit=1): key=%.1f ms upload=%.1f ms\n",
+                            ubatch->n_tokens, (t_up0 - t0)/1000.0, (t_up1 - t_up0)/1000.0);
+                    }
                 }
             }
         }
-        if (do_prof) {
-            LLAMA_LOG_INFO("    engram(n=%u, ids=%zu): hash=%.1f ms prefetch=%.1f ms gather=%.1f ms upload=%.1f ms\n",
-                ubatch->n_tokens, all.size(), (t1 - t0)/1000.0, (t2 - t1)/1000.0, gather_ms, upload_ms);
+        if (!bg_hit) {
+            // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
+            std::vector<std::vector<int32_t>> ids(engram_ids.size());
+            std::vector<int32_t> all;
+            for (size_t e = 0; e < engram_ids.size(); ++e) {
+                model.engram_hash((int) e, *ubatch, prev, ids[e]);
+                all.insert(all.end(), ids[e].begin(), ids[e].end());
+            }
+            const int64_t t1 = do_prof ? ggml_time_us() : 0;
+            if (model.can_prefetch.count(model.per_layer_tok_embd)) {
+                llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
+            }
+            const int64_t t2 = do_prof ? ggml_time_us() : 0;
+            double gather_ms = 0.0, upload_ms = 0.0;
+            std::vector<float> rows;
+            for (size_t e = 0; e < engram_ids.size(); ++e) {
+                if (engram_ids[e]->buffer) {
+                    if (engram_tab[e]) {
+                        // host gather: same rows and conversion as the CPU GET_ROWS
+                        const int64_t tg0 = do_prof ? ggml_time_us() : 0;
+                        rows.resize(ids[e].size()*engram_tab[e]->ne[0]);
+                        llm_graph_host_get_rows(engram_tab[e], ids[e].data(), (int64_t) ids[e].size(), rows.data());
+                        const int64_t tg1 = do_prof ? ggml_time_us() : 0;
+                        ggml_backend_tensor_set(engram_ids[e], rows.data(), 0, rows.size()*sizeof(float));
+                        if (do_prof) {
+                            const int64_t tg2 = ggml_time_us();
+                            gather_ms += (tg1 - tg0)/1000.0;
+                            upload_ms += (tg2 - tg1)/1000.0;
+                        }
+                    } else {
+                        ggml_backend_tensor_set(engram_ids[e], ids[e].data(), 0, ids[e].size()*sizeof(int32_t));
+                    }
+                }
+            }
+            if (do_prof) {
+                LLAMA_LOG_INFO("    engram(n=%u, ids=%zu, bg_hit=0): hash=%.1f ms prefetch=%.1f ms gather=%.1f ms upload=%.1f ms\n",
+                    ubatch->n_tokens, all.size(), (t1 - t0)/1000.0, (t2 - t1)/1000.0, gather_ms, upload_ms);
+            }
         }
     }
 

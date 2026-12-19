@@ -172,6 +172,27 @@ After multi-threading `dsv4_set_kq_mask`, `llm_graph_input_dsv4::set_input` (mas
 - Ubatch 2 (`16384` tok): `set_inputs = 739 ms`, total `5,391 ms` (**3,039 tok/s**).
 - Ubatch 3 (`8797` tok): `set_inputs = 342 ms`, total `3,573 ms` (**2,462 tok/s**).
 
+---
+
+## Commit 8: Background Engram NVMe prefetch + host gather pipelining (`src/llama-model.h`, `src/models/deepseek41.cpp`, `src/llama-context.{h,cpp}`)
+
+### Problem
+Even with parallel `dsv4` mask fill, `llm_graph_input_dsv41::set_input` still stalled before every prefill ubatch on synchronous NVMe Engram `llama_prefetch_rows` + `llm_graph_host_get_rows` (~400-670 ms per 16k ubatch).
+
+### Changes
+- Added `llama_dsv41_engram_bg_start()` and `llama_dsv41_engram_bg_wait()` in `src/models/deepseek41.cpp` (declared in `src/llama-model.h`, enabled by default, `LLAMA_DSV41_ENGRAM_ASYNC=0` to disable).
+- In `llama_context::decode()`, when a multi-ubatch single-sequence prefill batch arrives (`n_batch > n_ubatch`), `process_ubatch()` launches a background thread right after `set_inputs()` (concurrently with `graph_compute()`) to hash, NVMe-prefetch, and host-gather Engram rows for ubatch `k+1`.
+- In `llm_graph_input_dsv41::set_input()`, a 64-bit FNV-1a checksum of `(model, n_tokens, tokens, pos, prev)` guarantees bit-exactness before skipping straight to `ggml_backend_tensor_set()`.
+
+### Measurements (`req_50k.json`, 41,565 tokens, `--ctx-checkpoints 0`, `LLAMA_MOE_LAYER_MAJOR=0`, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1`)
+
+| Config | 41.5k Prefill | Time | Ubatch `set_inputs` (`bg_hit=1`) | Steady-State |
+|---|---:|---:|---|---:|
+| Commit 7 (`-b 16384 -ub 16384`, no DSpark) | 2,594.0 tok/s | 16.02 s | 739 ms (ub2), 342 ms (ub3) | 3,039 tok/s |
+| **Commit 8 (`-b 65536 -ub 16384`, no DSpark)** | **3,028.5 tok/s** | **13.72 s** | **471 ms (ub2), 183 ms (ub3)** *(Engram key=1-2 ms, upload=40-56 ms)* | **3,788 tok/s** |
+| Commit 8 (`-b 65536 -ub 8192`, with DSpark) | 2,095.8 tok/s | 19.83 s | **132-154 ms** (down from 544 ms; note `-b 65536` enlarges DSpark hookup buffer, use `-b 16384`/`32768` with DSpark) | 2,480 tok/s |
+
+
 
 
 

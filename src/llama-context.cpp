@@ -1004,6 +1004,7 @@ llama_context::~llama_context() {
     }
 
     // wait for any pending asynchronous copies into the output buffers before they are freed
+    llama_dsv41_engram_bg_wait();
     synchronize();
 
     sched_slots_free();
@@ -2858,6 +2859,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         moe_cache->prepare(ubatch.n_tokens);
     }
 
+    if (!dsv41_next_engram.tokens.empty()) {
+        llama_dsv41_engram_bg_start(
+            model,
+            std::move(dsv41_next_engram.tokens),
+            std::move(dsv41_next_engram.pos),
+            std::move(dsv41_next_engram.prev_prefix));
+        dsv41_next_engram.tokens.clear();
+        dsv41_next_engram.pos.clear();
+        dsv41_next_engram.prev_prefix.clear();
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (do_prof) {
         synchronize();
@@ -3538,6 +3550,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache_seed_begin(ubatch, last_large, n_outputs);
             if (large) {
                 moe_cache->count_large_ubatch();
+            }
+        }
+
+        dsv41_next_engram.tokens.clear();
+        dsv41_next_engram.pos.clear();
+        dsv41_next_engram.prev_prefix.clear();
+        if (model.arch == LLM_ARCH_DEEPSEEK41 && ubatch.n_tokens > 256 && ubatch.n_seqs_unq == 1 && !ubatch.is_mixed() &&
+                batch_inp.tokens.size() == (size_t) n_tokens_all && n_tokens_prev + ubatch.n_tokens < n_tokens_all) {
+            const int64_t next_off = n_tokens_prev + ubatch.n_tokens;
+            const int64_t next_len = std::min<int64_t>(cparams.n_ubatch, n_tokens_all - next_off);
+            const int64_t n_prev   = std::max<int64_t>(0, model.hparams.ple_ngram_size - 1);
+            dsv41_next_engram.tokens.resize((size_t) next_len);
+            dsv41_next_engram.pos.resize((size_t) next_len);
+            for (int64_t i = 0; i < next_len; ++i) {
+                dsv41_next_engram.tokens[(size_t) i] = batch_inp.tokens[(size_t) (next_off + i)].id;
+                dsv41_next_engram.pos[(size_t) i]    = batch_inp.tokens[(size_t) (next_off + i)].pos[0];
+            }
+            dsv41_next_engram.prev_prefix.resize((size_t) n_prev, LLAMA_TOKEN_NULL);
+            for (int64_t p = 0; p < n_prev; ++p) {
+                const int64_t src_idx = next_off - n_prev + p;
+                if (src_idx >= 0) {
+                    dsv41_next_engram.prev_prefix[(size_t) p] = batch_inp.tokens[(size_t) src_idx].id;
+                }
             }
         }
 

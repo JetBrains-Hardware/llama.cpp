@@ -1255,3 +1255,11 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// Background Engram NVMe prefetch + host gather for DeepSeek-V4.1 multi-ubatch prefill
+void llama_dsv41_engram_bg_start(
+        const llama_model & model,
+        std::vector<llama_token> tokens,
+        std::vector<llama_pos>   pos,
+        std::vector<llama_token> prev_prefix);
+void llama_dsv41_engram_bg_wait();
