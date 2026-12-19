@@ -712,6 +712,12 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   - `req_50k.json` T1 (`r1 m2`, `cs=0.45`): hit rate `56.7% -> 62.6%` (`+5.9 pp`, `-1,360` misses, `88.8%` prec), `29.65 -> 29.85 t/s` (`mean_acc=3.77`).
 - **Parity (`check_compact_parity.py`, `LLAMA_MOE_CPU_PF=1`):** `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.119404`, `mean_lp_diff=0.003712`.
 
+---
+
+## Commit 43: Update `PASSDOWN-decode.md` with Commit 41-42 results and `L-2`/PCIe-saturation handoff (`PASSDOWN-decode.md`)
+
+- Recorded Commit 41 (`2d9644a8e`, `ROOFLINE-decode.md`) and Commit 42 (`0677d21de`, `LLAMA_MOE_CPU_PF=1` CPU cross-layer predictor + reserved prefetch slots), added Strata prefill-seeded cache (`STRATA_RAM_ADAPT2` / `sp.on_routes`) + cold-start `share_q` to backlog, and documented next-session focus on `L-1`/`L-2`/`L-3` predictor accuracy, execution path, Pass-1 vs PCIe DMA overlap verification, and per-turn PCIe H2D saturation audit.
+
 
 
 

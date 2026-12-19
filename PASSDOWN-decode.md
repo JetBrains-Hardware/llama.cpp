@@ -4,11 +4,11 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
+  - `0677d21de` - `moe-cache : add opt-in CPU cross-layer predictor with reserved prefetch slots` (Commit 42)
+  - `2d9644a8e` - `docs : add ROOFLINE-decode.md with T1 VRAM, timing, roofline, and Belady cache analysis` (Commit 41)
+  - `9e0c3a046` - `docs : update PASSDOWN-decode.md with Commit 39, #3 drafter quant, and roofline handoff` (Commit 40)
   - `7c6cf678c` - `cuda : add split-K float4 F32 mmvf and tune sm_120 mmq-few crossover` (Commit 39)
-  - `1f91342ca` - `docs : update PASSDOWN-decode.md with Commit 37 and #2/#3 handoff` (Commit 38)
   - `4f2007192` - `ggml : cache gallocr allocation plans across graph topologies` (Commit 37)
-  - `892dbffab` - `docs : update PASSDOWN-decode.md with Commits 34-35 and #1/#2/#3 handoff` (Commit 36)
-  - `8c60f563b` - `speculative : default --spec-draft-n-max to block_size for anchor-first DSpark drafts` (Commit 35)
 - **Repo Rules (`AGENTS.md`):**
   - Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity). Use ASCII only and `Assisted-by:` trailer. Ask user confirmation before `git commit`.
   - **Do NOT focus on or optimize for repeated-request Turn 2 (T2) benchmarks**: in real life requests are never repeated. Always measure realistic single-turn / first-turn decode (`req_50k.json` T1 and `req_32k.json` T1).
@@ -135,17 +135,25 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - **`dspark_exp_iq2xxs.gguf` (`4,059 MiB`, `-844 MiB` vs Q2_K, `18,418 MiB` cache -- winner):** `req_32k.json` T1 **`44.92 - 45.09 t/s`** (`11.33 - 11.38 s`, `pp=1914 - 1953 t/s`, `acc=362/443 = 81.7%`, `mean_acc=3.70`, `hit=70.6%`, `misses=27,942`, `up_tot=155,123 MiB`, `510 MiB` free VRAM); `req_50k.json` T1 `29.65 t/s` (`3.30 s`, `pp=1727.4 t/s`, `acc=74.2%`, `mean_acc=3.77`, `hit=56.7%`).
   - `dspark_exp_iq1m.gguf` (`3,552 MiB`, `-1,350 MiB` vs Q2_K, `18,566 MiB` cache): `req_32k.json` T1 `42.44 t/s` (`acc=77.2%`, `mean_acc=3.52`, `hit=70.7%`, `n=150 total=60.59 ms/step`).
 
-### Next Session Focus: Decode VRAM Budget, Per-Stage Timing, Theoretical Hardware Roofline, and Belady-Optimal Ideal Cache Limit
-- Build a complete, verified analytical + measured table for realistic single-turn decode (`req_32k.json` T1 and `req_50k.json` T1, winning config: `dspark_exp_iq2xxs.gguf`, `--moe-cache-mib 18450`, `--spec-draft-p-min 0.55`, `cs=0.45`):
-  1. **VRAM breakdown during decode** (target dense weights `7,356 MiB`, target MoE cache `18,418 MiB`, target KV + compute buffers, drafter `4,059 MiB` + KV/compute, CUDA context / WDDM overhead, free VRAM `~510 MiB`, total `32,606 MiB`).
-  2. **Per-stage decode timing** (draft step, attention + Q/K/V/O + FlashAttn + concat/HCA, router + top-k + MoE cache lookup/LRU, routed MoE GPU hits vs PCIe H2D DMA vs CPU AVX-512 experts, shared expert + HC pre/post/comb, lm_head/sampling, CUDA graph launch / host overhead).
-  3. **Theoretical hardware limits for every stage**:
-     - **GPU compute limit** (RTX 5090 `sm_120` FP16/BF16/INT8/FP32 FLOPs)
-     - **VRAM HBM3e read limit** (`1,792 GB/s` theoretical; exact bytes read per stage)
-     - **PCIe H2D read limit** (Windows WDDM uncached DDR5-backed peak `41.0 GB/s` = `38.2 GiB/s`; also joint 2-channel DDR5 ceiling `67-70 GB/s` shared with CPU experts)
-     - **Ideal / clairvoyant cache limit (Belady's MIN algorithm)**: trace exact expert IDs selected per layer across `req_32k.json` T1 (and `req_50k.json` T1), simulate Belady's optimal offline eviction at `18,418 MiB` cache capacity (exact slot count per layer) vs current LRU, and compute the resulting minimum misses, minimum PCIe/DDR5 transfer time, and theoretical decode `t/s` ceiling!
+### Completed This Session: Roofline Analysis (`ROOFLINE-decode.md`, Commit 41) & CPU Cross-Layer Predictor (`0677d21de`, Commit 42)
+- **`ROOFLINE-decode.md` (Commit 41 `2d9644a8e`):** Full verified accounting of all `32,606 MiB` decode VRAM (`30,545.74 MiB` explicit `llama.cpp` + `956.26 MiB` CUDA/cuBLAS + `172.00 MiB` CUDA graph pool + `418.00 MiB` WDDM + `514.00 MiB` free), per-stage wall-clock (`PROF_DEC`) and GPU kernel (`CUDA_PROF_OPS=2`) timings, RTX 5090 roofline (`0.19 ms/step` compute floor, `1,792 GB/s` GDDR7, `41.0 GB/s` WDDM PCIe H2D, `67-70 GB/s` 2-ch DDR5), and Belady's MIN offline cache simulation (`1,842` slots = `11.99%` of 15,360 experts):
+  - `req_32k` T1: Pure LRU `66.55%`, Live CRF-LRFU (`cs=0.45`) `70.61%`, Belady MIN `82.03%` (`-39.0%` misses, `68.9-77.1 t/s` engine ceiling), Compulsory cold-start floor `91.10%` (`8,445` distinct experts).
+  - `req_50k` T1: Pure LRU `55.91%`, Live CRF-LRFU `56.67%`, Belady MIN `68.63%`, Compulsory cold-start floor `71.46%` (`91.0%` of Belady misses are unavoidable cold-start compulsory misses).
+  - Strata `STRATA_ADAPT_FETCH` (`d=0.7/4..0.95/4`) simulated on exact traces scored `69.88% / 52.83%`, slightly below live CRF-LRFU (`70.61% / 56.67%`) because DeepSeek-V4.1 has strong short-term recency locality and `cs=0.45` already acts as a cold-miss admission filter.
+- **CPU Cross-Layer Predictor + Reserved Prefetch Slots (Commit 42 `0677d21de`, `LLAMA_MOE_CPU_PF=1`, default OFF):**
+  - Pre-scales `ffn_gate_inp[il+1]` by `ffn_norm[il+1] / ffn_norm[il]` into per-row INT8 (`73.1 MiB` total for 39L -> fits 100% in 9950X3D's 96 MiB 3D V-Cache L3), runs AVX-512 VNNI (`_mm512_dpbusd_epi32`) on a dedicated background thread (`avg_pred = 474 us/layer`, `bg_wait = 0.00 ms`, zero GPU ops), and prefetches into `P` dedicated non-evicting reserved slots (`O(1)` slot swap on hit, zero eviction on wrong guess).
+  - `req_32k` T1 (`r1 m2`, `SLOTS=2`, `cs=0.45`): hit `70.6% -> 76.3%` (`+5.7 pp`, `-5,047` misses, `84.2%` prec), `cpu_run` `37.82 -> 29.02 / 24.78 ms` (`n=100 / 150`), `total` `66.01 -> 63.29 / 56.98 ms` (`copy_wt` `22.17 -> 28.14 / 26.88 ms`), `41.80 t/s` (`mean_acc=3.43` vs `3.70`); `req_50k` T1: hit `56.7% -> 62.6%` (`+5.9 pp`, `88.8%` prec), `29.65 -> 29.85 t/s`.
+  - Negative result: `MODE=2` (CPU L3 `_mm_prefetch` only) regressed `44.92 -> 43.17 t/s` (`cpu_run` `+2.0 ms/step`) due to L3/DDR5 contention with the 16 AVX-512 worker threads.
+  - Parity (`check_compact_parity.py`, `LLAMA_MOE_CPU_PF=1`): **`64/64` exact**.
 
-### Remaining Lower-Priority Backlog (After #1, #2, #3)
+### Next Session Focus: Earlier Prediction (`L-2` / `L-3`), Pass-1 Overlap Verification, and PCIe Saturation Audit
+1. **Multi-layer-ahead prediction (`L-1` vs `L-2` vs `L-3`) accuracy table:** Measure precision, recall, and predicted/hit misses per layer across rank/vote thresholds when predicting layer `L` from `L-1`, `L-2`, and `L-3` on `req_32k.json` T1 (and `req_50k.json` T1).
+2. **Predictor execution path & timing:** Map the exact CPU/GPU execution path for `L-1` and `L-2` prediction, including whether `L-2` prediction can run right after GPU Pass 1 (already-resident experts) finishes computing (during spare time) instead of delaying prefetch submission by `474 us` behind Pass 2 DMA.
+3. **Verify Pass-1 vs PCIe H2D overlap:** Measure/verify whether GPU Pass 1 (`ffn_moe_gate/up/down` for already-resident VRAM hits) currently overlaps cleanly with waiting for PCIe H2D uploads of missing experts (`two-pass full DMA` + `next_pf` on RTX 5090's single copy engine `asyncEngineCount=1`), and quantify any serialization gaps.
+4. **General PCIe H2D saturation audit per turn / per layer:** Measure exact PCIe H2D busy time vs total decode step time (`copy_wt` + `cpu_run`) across `req_32k` T1 and `req_50k` T1 (cold steps 1-50 vs steady steps 51-150) to answer directly: **do we even have spare PCIe H2D capacity left, or are PCIe (`41.0 GB/s`) / DDR5 (`67-70 GB/s`) already saturated?**
+
+### Remaining Backlog (Prioritized)
+- **Prefill-seeded expert cache / CRF + cold-start `share_q` (from Strata `149-prefetch` / `STRATA_RAM_ADAPT2` `prefill.cpp:5831` + `generate.cpp:15390` `sp.on_routes`):** Tally expert routing frequencies during the current request's prefill (especially prompt tail) to seed `crf[]` / pre-warm top slots on `vram_reclaim()`, and allow `cs=0.45` CPU sharing during cold-start fill instead of `share_q = 0` for the first ~15-18 steps (currently forces >50% of `req_50k` T1 to run PCIe-only at `41 GB/s`).
 - **#4:** Eliminate 38x `k_all = ggml_concat(raw_k, comp_k, 2)` copy (`~2.0 ms/step` at `k=6`, `+0.8 to +1.1 t/s`).
 - **#5:** Skip empty CPU splits at scheduler level (`cpu_experts.empty()`, `+0.3 to +0.7 t/s` cold T1, bigger at high hit rates).
 - **#6:** Skip empty Pass 2 in `use_2p` (`fills.empty()`, `+0.1 to +0.3 t/s`).
