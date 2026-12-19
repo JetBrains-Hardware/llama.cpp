@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-moe-cache.h"
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
@@ -1370,6 +1371,18 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     int64_t n_rows = n_tokens;
     std::unique_ptr<llm_graph_input_dsv4> inp_dsv4_pruned;
 
+    if (moe_cache != nullptr) {
+        moe_cache->clear_prefetch_ids();
+    }
+    const int prefetch_exp_k = [&]() -> int {
+        if (moe_cache == nullptr || n_tokens > 8) return 0;
+        const char * e = std::getenv("LLAMA_DSV41_PREFETCH_EXP");
+        if (e == nullptr || std::atoi(e) == 0) return 0;
+        const char * ek = std::getenv("LLAMA_DSV41_PREFETCH_K");
+        const int k = (ek && std::atoi(ek) > 0) ? std::atoi(ek) : (int) hparams.n_expert_used();
+        return std::min(k, (int) n_expert);
+    }();
+
     for (int il = 0; il < n_layer; ++il) {
         if (il == prune_layer_id + 1 && can_prune && (n_slice_rows < n_slice_tokens || need_raw_mask)) {
             if (n_slice_rows == 0) {
@@ -1505,6 +1518,20 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
         cur = build_hc_pre(inpL, attn_mix.pre, il);
         cb(cur, "hc_ffn_pre", il);
+
+        if (prefetch_exp_k > 0 && il + 1 < n_layer) {
+            // Horizon B: predict layer il+1 experts from pre-FFN state of layer il, computed in layer il's router split
+            const auto & nl = model.layers[il + 1];
+            ggml_tensor * p_nrm = build_norm(cur, nl.ffn_norm, nullptr, LLM_NORM_RMS, il + 1);
+            ggml_tensor * p_lg  = build_lora_mm(nl.ffn_gate_inp, p_nrm);
+            ggml_tensor * p_pr  = ggml_sqrt(ctx0, ggml_softplus(ctx0, p_lg));
+            ggml_tensor * p_b   = (ubatch.embd != nullptr && nl.ffn_exp_probs_b_vl) ? nl.ffn_exp_probs_b_vl : nl.ffn_exp_probs_b;
+            ggml_tensor * p_sc  = p_b ? ggml_add(ctx0, hparams.router_bias_on_logits ? p_lg : p_pr, p_b) : p_pr;
+            ggml_tensor * p_ids = ggml_top_k(ctx0, p_sc, prefetch_exp_k);
+            ggml_set_output(p_ids);
+            ggml_build_forward_expand(gf, p_ids);
+            moe_cache->set_prefetch_ids(il, p_ids);
+        }
 
         ggml_build_forward_expand(gf, residual);
         ggml_build_forward_expand(gf, ffn_mix.post);

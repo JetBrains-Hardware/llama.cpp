@@ -367,6 +367,28 @@ In Commit 13, `ggml_cuda_lightning_indexer_cublas` chunked only over `t0` with `
 - Decode MoE cache expanded `20,479 -> 21,458 MiB` (`hit=69.8%`, `1,536 MiB/step`) at identical `31.2 GiB` VRAM; `-b 65536 -ub 16384` now prefills at **`3,228 tok/s` (13.49 s)** without WDDM spill during decode.
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.001745`.
 
+---
+
+## Commit 18: Opt-in async next-layer MoE expert prefetcher (`LLAMA_DSV41_PREFETCH_EXP=1`) (`src/llama-moe-cache.{h,cpp}`, `src/models/deepseek41.cpp`)
+
+### Motivation & Prediction Probe
+Measured next-layer expert router prediction across 150 5-token verify steps (`n_exp=384`, `top-6`, `avg 20.0` unique true experts/layer across `L1..L39`) on `req_50k.json`:
+- Horizon A (`pre-attn(il)` -> router `il`, overlaps Attention `il`): `80.4%` block-union recall at `K=6` (`87.0%` at `K=8`, `91.8%` at `K=12`; `L30-39` hits `85.3/96.7%`).
+- Horizon B (`pre-ffn(il-1)` -> router `il`, overlaps entire MoE `il-1` + Attention `il`): `71.0%` block-union recall at `K=6` (`78.5%` at `K=8`, `85.5%` at `K=12`; `L30-39` hits `77.3/92.0%`).
+
+### Changes
+- `src/models/deepseek41.cpp`: Under `LLAMA_DSV41_PREFETCH_EXP=1` (decode `n_tokens <= 8`), computes layer `il+1`'s predicted top-`K` (`LLAMA_DSV41_PREFETCH_K`, default 6) expert IDs from layer `il`'s `hc_ffn_pre` in layer `il`'s router split and binds them via `moe_cache->set_prefetch_ids(il, p_ids)`.
+- `src/llama-moe-cache.{h,cpp}`:
+  - Added `moe_cache_lru::plan_prefetch()` ranking predicted misses by `(token_votes, best_rank, CRF)`, protecting active experts of layer `il` (`seen[] == seen_gen`) and predicted experts of `il+1`, and inserting at class 0 (`LLAMA_DSV41_PREFETCH_MIN_VOTES`, default 2; `LLAMA_DSV41_PREFETCH_MAX`, default 4).
+  - Enqueues `gate`/`up`/`down` H2D copies asynchronously on `dma.queue` after layer `il`'s `down_dma`, with GPU-side `next_pf.wait_on(backend)` on layer `il+1` after `plan()` (0 extra host syncs) and host sync on `vram_lend()`.
+
+### Measurements (`req_50k.json`, `-c 65536 -b 8192 -ub 8192`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache)
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.002120`.
+- Control (`PREFETCH_EXP=0`, `cpu_share=0.35`): T1 `27.46 t/s`, T2 `31.23 t/s` (`99.7 ms/step` verify, `hit=69.8%`, `1,536 MiB/step`).
+- `PREFETCH_EXP=1` (`K=6, min_votes=2, max=4`, `cpu_share=0.35`): T1 `29.14 t/s`, T2 `32.14 t/s` (`99.8 ms/step` verify, `hit=73.6%`, `1,622 MiB/step`).
+- `PREFETCH_EXP=1` (`K=6, min_votes=1, max=12`, `cpu_share=0.35`): T2 `25.18 t/s` (`133.4 ms/step`, `hit=83.0%`, `2,797 MiB/step` — false positives + stealing CPU-share misses nearly doubled PCIe traffic).
+- Control (`PREFETCH_EXP=0`, `cpu_share=0.00`): T2 `31.59 t/s` (`110.6 ms/step` verify, `hit=70.5%`, `2,269 MiB/step` = `39.9 ms` PCIe floor -> ~71 ms/step non-PCIe overhead).
+
 
 
 

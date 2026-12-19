@@ -296,6 +296,8 @@ struct moe_cache_lru {
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
+    std::vector<uint32_t> pf_seen; // [n_expert] deduplication & protection for next-layer prefetch
+    uint32_t pf_seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
@@ -324,6 +326,8 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        pf_seen.assign(n_expert, 0);
+        pf_seen_gen = 0;
     }
 
     // clear all slot bindings when VRAM banks are temporarily evicted/reclaimed, preserving CRF frequency history
@@ -580,6 +584,118 @@ struct moe_cache_lru {
             clock[il] += n_tokens;
         }
         return true;
+    }
+
+    // prefetch predicted missing experts for next_il without evicting any active expert of protect_il (in seen[]==seen_gen)
+    // or any already-cached predicted expert of next_il. Inserted at class 0 so false positives are evicted first.
+    // pred_ids has shape [k_pred, n_tokens] (column-major: token t, rank r at t*k_pred + r).
+    void plan_prefetch(int32_t next_il, int32_t protect_il, const int32_t * pred_ids, size_t n_pred,
+            int32_t k_pred, size_t max_pf, int32_t min_votes, std::vector<fill> & pf_fills) {
+        pf_fills.clear();
+        if (next_il < 0 || next_il >= (int32_t) slot_map.size() || slot_map[next_il] == nullptr || max_pf == 0 || k_pred <= 0) {
+            return;
+        }
+        if (++pf_seen_gen == 0) {
+            std::fill(pf_seen.begin(), pf_seen.end(), 0);
+            pf_seen_gen = 1;
+        }
+        int32_t * next_slots = slot_map[next_il];
+        // Count token votes and best rank per predicted expert
+        static thread_local std::vector<int32_t> votes;
+        static thread_local std::vector<int32_t> best_rank;
+        static thread_local std::vector<int32_t> cands;
+        if ((int32_t) votes.size() < n_expert) {
+            votes.assign(n_expert, 0);
+            best_rank.assign(n_expert, 999);
+        }
+        cands.clear();
+        for (size_t i = 0; i < n_pred; ++i) {
+            const int32_t e = pred_ids[i];
+            if (e < 0 || e >= n_expert) {
+                continue;
+            }
+            const int32_t r = (int32_t) (i % (size_t) k_pred);
+            if (pf_seen[e] != pf_seen_gen) {
+                pf_seen[e] = pf_seen_gen;
+                votes[e] = 1;
+                best_rank[e] = r;
+                if (next_slots[e] >= n_slots) {
+                    cands.push_back(e);
+                }
+            } else {
+                votes[e]++;
+                if (r < best_rank[e]) best_rank[e] = r;
+            }
+        }
+        if (cands.empty()) {
+            return;
+        }
+        // Prioritize highest vote count, then best router rank, then highest historical CRF
+        std::sort(cands.begin(), cands.end(), [&](int32_t a, int32_t b) {
+            if (votes[a] != votes[b]) return votes[a] > votes[b];
+            if (best_rank[a] != best_rank[b]) return best_rank[a] < best_rank[b];
+            return crf[make_key(next_il, a)] > crf[make_key(next_il, b)];
+        });
+        misses.clear();
+        for (int32_t e : cands) {
+            if (votes[e] < min_votes) {
+                break;
+            }
+            misses.push_back(e);
+            if (misses.size() >= max_pf) {
+                break;
+            }
+        }
+        if (misses.empty()) {
+            return;
+        }
+        std::sort(misses.begin(), misses.end());
+        auto is_protected = [&](int32_t key) -> bool {
+            if (key < 0) return false;
+            const int32_t kl = key_layer(key);
+            const int32_t ke = key_expert(key);
+            if (kl == protect_il && seen[ke] == seen_gen) return true;
+            if (kl == next_il && pf_seen[ke] == pf_seen_gen) return true;
+            return false;
+        };
+        for (int32_t e : misses) {
+            int32_t res = -1;
+            double res_score = -1.0;
+            for (int c = 0; c < n_class; ++c) {
+                int32_t s = -1;
+                for (int32_t cur_s = head[c]; cur_s >= 0; cur_s = next[cur_s]) {
+                    if (!is_protected(key_of[cur_s])) {
+                        s = cur_s;
+                        break;
+                    }
+                }
+                if (s < 0) continue;
+                const int32_t key = key_of[s];
+                if (key < 0) {
+                    res = s;
+                    break;
+                }
+                const int64_t age = clock[key_layer(key)] - last_use[key];
+                const double score = std::ldexp((double) age, -c);
+                if (score > res_score) {
+                    res = s;
+                    res_score = score;
+                }
+            }
+            if (res < 0) {
+                break;
+            }
+            if (key_of[res] >= 0) {
+                slot_map[key_layer(key_of[res])][key_expert(key_of[res])] = empty;
+            } else {
+                n_filled++;
+            }
+            const int32_t key = make_key(next_il, e);
+            key_of[res] = key;
+            next_slots[e] = res;
+            move(res, 0);
+            pf_fills.push_back({ e, res });
+        }
     }
 
     // the device admits experts without use(): each cached key gets a CRF of at least 1, so class_of() and victim() see a valid key
@@ -1354,7 +1470,7 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
-        void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched) {
+        void ensure_queue(ggml_backend_t backend) {
             if (!tried) {
                 tried = true;
                 const auto dev = ggml_backend_get_device(backend);
@@ -1365,6 +1481,10 @@ struct llama_moe_cache::impl {
                     queue.reset();
                 }
             }
+        }
+
+        void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched) {
+            ensure_queue(backend);
             // The gate, scales and slot map are now enqueued. Give them PCIe priority.
             if (queue) {
                 ggml_backend_event_record(start.get(), backend);
@@ -1388,6 +1508,70 @@ struct llama_moe_cache::impl {
             ++immediate;
         }
     } dma;
+
+    struct next_layer_prefetch {
+        struct part { ggml_tensor * bank; const void * src; size_t offset, size; };
+        static constexpr int max_parts = 192;
+        part parts[max_parts];
+        int count = 0;
+        bool inflight = false;
+        ggml_backend_event_ptr ready;
+        size_t total_experts = 0;
+        size_t total_bytes   = 0;
+        size_t total_calls   = 0;
+
+        ~next_layer_prefetch() {
+            if (total_calls > 0) {
+                LLAMA_LOG_INFO("MoE next-layer prefetch: %zu calls, %zu experts (%.2f MiB)\n",
+                    total_calls, total_experts, total_bytes / (1024.0 * 1024.0));
+            }
+        }
+
+        void wait_on(ggml_backend_t backend) {
+            if (inflight && ready) {
+                ggml_backend_event_wait(backend, ready.get());
+                inflight = false;
+            }
+        }
+
+        void sync_host(down_dma & d) {
+            if (inflight && d.queue) {
+                ggml_backend_synchronize(d.queue.get());
+                inflight = false;
+            }
+            count = 0;
+        }
+
+        void submit(ggml_backend_t backend, down_dma & d, bool dma_already_synced) {
+            if (count == 0) {
+                return;
+            }
+            d.ensure_queue(backend);
+            if (!d.queue) {
+                count = 0;
+                return;
+            }
+            if (!ready) {
+                ready.reset(ggml_backend_event_new(ggml_backend_get_device(backend)));
+                if (!ready) {
+                    count = 0;
+                    return;
+                }
+            }
+            if (!dma_already_synced) {
+                ggml_backend_event_record(d.start.get(), backend);
+                ggml_backend_event_wait(d.queue.get(), d.start.get());
+            }
+            for (int i = 0; i < count; ++i) {
+                const auto & p = parts[i];
+                ggml_backend_tensor_set_async(d.queue.get(), p.bank, p.src, p.offset, p.size);
+            }
+            ggml_backend_event_record(ready.get(), d.queue.get());
+            inflight = true;
+            count = 0;
+            total_calls++;
+        }
+    } next_pf;
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -1486,6 +1670,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        ggml_tensor * prefetch_ids = nullptr; // optional I32 predicted expert IDs for layer il+1
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
         std::vector<const void *> host_dev;
@@ -3254,6 +3439,17 @@ struct llama_moe_cache::impl {
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+
+        static thread_local std::vector<int32_t> pf_ids;
+        static thread_local std::vector<moe_cache_lru::fill> pf_fills;
+        pf_ids.clear();
+        int32_t pf_k = 0;
+        if (l.prefetch_ids != nullptr && l.prefetch_ids->buffer != nullptr && ggml_nelements(l.prefetch_ids) > 0) {
+            pf_ids.resize(ggml_nelements(l.prefetch_ids));
+            pf_k = (int32_t) l.prefetch_ids->ne[0];
+            ggml_backend_tensor_get_async(backend, l.prefetch_ids, pf_ids.data(), 0, ggml_nbytes(l.prefetch_ids));
+        }
+
         ggml_backend_synchronize(backend);
 
         if (trace != nullptr) {
@@ -3284,6 +3480,9 @@ struct llama_moe_cache::impl {
                 l.cpu_experts.push_back(f.expert);
             }
         }
+
+        // GPU-side stream wait (no host stall) on any in-flight async prefetch from layer il-1 before writing/reading slots
+        next_pf.wait_on(backend);
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -3357,12 +3556,76 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[l.owner], 0, ggml_nbytes(l.slot_map));
 
+        // Plan async next-layer prefetch for il + 1 (if predicted IDs were computed in this layer's router split)
+        if (!pf_ids.empty() && il + 1 < (int32_t) layers.size()) {
+            const layer & nl = layers[il + 1];
+            if (nl.ig == l.ig && nl.owner >= 0 && nl.owner != l.owner && nl.experts.size() == l.experts.size()) {
+                static const size_t max_pf = [] {
+                    const char * e = std::getenv("LLAMA_DSV41_PREFETCH_MAX");
+                    return (e && std::atoi(e) > 0) ? (size_t) std::atoi(e) : (size_t) 4;
+                }();
+                static const int32_t min_votes = [] {
+                    const char * e = std::getenv("LLAMA_DSV41_PREFETCH_MIN_VOTES");
+                    return (e && std::atoi(e) > 0) ? std::atoi(e) : 2;
+                }();
+                bool all_pinned = true;
+                for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
+                    if (reader && !pins.has(nl.experts[ip])) {
+                        all_pinned = false;
+                        break;
+                    }
+                }
+                if (all_pinned) {
+                    g.lru.plan_prefetch(nl.owner, l.owner, pf_ids.data(), pf_ids.size(), pf_k, max_pf, min_votes, pf_fills);
+                    if (!pf_fills.empty()) {
+                        size_t pf_bytes = 0;
+                        for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
+                            const ggml_tensor * w = nl.experts[ip];
+                            ggml_tensor * bank = g.banks[ip];
+                            const size_t expert_size = w->nb[2];
+                            for (size_t i = 0; i < pf_fills.size(); ) {
+                                size_t n = 1;
+                                while (i + n < pf_fills.size() &&
+                                       pf_fills[i + n].expert == pf_fills[i].expert + (int32_t) n &&
+                                       pf_fills[i + n].slot   == pf_fills[i].slot   + (int32_t) n) {
+                                    n++;
+                                }
+                                const uint8_t * psrc = (const uint8_t *) w->data + pf_fills[i].expert * expert_size;
+                                if (next_pf.count < next_layer_prefetch::max_parts) {
+                                    next_pf.parts[next_pf.count++] = { bank, psrc, pf_fills[i].slot * expert_size, n * expert_size };
+                                    pf_bytes += n * expert_size;
+                                }
+                                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                                        const int64_t rows = g.scale_rows[ip][k];
+                                        const size_t scale_size = rows * sizeof(float);
+                                        if (next_pf.count < next_layer_prefetch::max_parts) {
+                                            next_pf.parts[next_pf.count++] = { scale_bank, nl.scales[ip][k].data() + pf_fills[i].expert * rows, pf_fills[i].slot * scale_size, n * scale_size };
+                                            pf_bytes += n * scale_size;
+                                        }
+                                    }
+                                }
+                                i += n;
+                            }
+                        }
+                        next_pf.total_experts += pf_fills.size();
+                        next_pf.total_bytes   += pf_bytes;
+                        st.bytes              += pf_bytes;
+                    }
+                }
+            }
+        }
+
         return true;
     }
 
     void vram_lend() {
         if (no_alloc || vram_lent) {
             return;
+        }
+        next_pf.sync_host(dma);
+        for (auto & l : layers) {
+            l.prefetch_ids = nullptr;
         }
         size_t freed = 0;
         for (device & d : devices) {
@@ -4248,8 +4511,12 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched) {
     const bool handled = pimpl->copy(backend, src, dst, graph);
-    if (pimpl->dma.count) {
+    const bool had_dma = pimpl->dma.count > 0;
+    if (had_dma) {
         pimpl->dma.submit(backend, graph, sched);
+    }
+    if (pimpl->next_pf.count) {
+        pimpl->next_pf.submit(backend, pimpl->dma, had_dma);
     }
     return handled;
 }
@@ -4338,6 +4605,18 @@ void llama_moe_cache::vram_lend() {
 
 void llama_moe_cache::vram_reclaim() {
     pimpl->vram_reclaim();
+}
+
+void llama_moe_cache::clear_prefetch_ids() const {
+    for (auto & l : pimpl->layers) {
+        l.prefetch_ids = nullptr;
+    }
+}
+
+void llama_moe_cache::set_prefetch_ids(int32_t il, ggml_tensor * ids) const {
+    if (il >= 0 && (size_t) il < pimpl->layers.size()) {
+        pimpl->layers[il].prefetch_ids = ids;
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

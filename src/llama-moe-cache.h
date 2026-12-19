@@ -128,6 +128,10 @@ public:
     void vram_lend();
     void vram_reclaim();
 
+    // opt-in next-layer predicted expert IDs (I32 tensor computed in layer il's router split, for async prefetch of il+1)
+    void clear_prefetch_ids() const;
+    void set_prefetch_ids(int32_t il, ggml_tensor * ids) const;
+
     // cumulative lookups of ubatches up to n_small_max tokens (host and device), the large batch copies are not included
     // read_device = false: the device counters of the last read, no device call (e.g. from a signal handler mid graph)
     llama_moe_cache_stats get_stats(bool read_device = true) const;
