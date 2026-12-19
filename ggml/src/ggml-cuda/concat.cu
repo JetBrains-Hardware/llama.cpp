@@ -398,6 +398,32 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
     }
 }
 
+template <typename T>
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_dim2_row_strided_ne1_1(
+        const T * __restrict__ x,
+        const T * __restrict__ y,
+        T       * __restrict__ dst,
+        int64_t ne0, int64_t ne02, int64_t ne2, int64_t ne3,
+        size_t x_nb2, size_t x_nb3,
+        size_t y_nb2, size_t y_nb3,
+        size_t d_nb2, size_t d_nb3) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    // 4 rows per 256-thread block when ne0 == 64 (or strided loop for general ne0)
+    for (int64_t i3 = blockIdx.y; i3 < ne3; i3 += gridDim.y) {
+        const T * x3 = x   + i3 * x_nb3;
+        const T * y3 = y   + i3 * y_nb3;
+        T       * d3 = dst + i3 * d_nb3;
+        for (int64_t i2 = blockIdx.x; i2 < ne2; i2 += gridDim.x) {
+            const T * src_row = (i2 < ne02) ? (x3 + i2 * x_nb2) : (y3 + (i2 - ne02) * y_nb2);
+            T       * dst_row = d3 + i2 * d_nb2;
+            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+                dst_row[i0] = src_row[i0];
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -424,6 +450,33 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
         if ((align_mask & 3) == 0) {
             concat_cont_cuda<uint32_t>(src0, src1, dst, dim, stream);
+            return;
+        }
+    }
+
+    if (dim == 2 && dst->ne[1] == 1 && ggml_is_contiguous_0(src0) && ggml_is_contiguous_0(src1) && ggml_is_contiguous_0(dst)) {
+        const size_t r0 = ggml_row_size(src0->type, src0->ne[0]);
+        const size_t r1 = ggml_row_size(src1->type, src1->ne[0]);
+        const size_t rd = ggml_row_size(dst->type,  dst->ne[0]);
+        const uintptr_t p0 = (uintptr_t) src0->data;
+        const uintptr_t p1 = (uintptr_t) src1->data;
+        const uintptr_t pd = (uintptr_t) dst->data;
+        const size_t align_mask = r0 | r1 | rd | p0 | p1 | pd |
+            src0->nb[2] | src0->nb[3] |
+            src1->nb[2] | src1->nb[3] |
+            dst->nb[2]  | dst->nb[3];
+        if ((align_mask & 15) == 0) {
+            const int64_t ne0 = rd / sizeof(uint4);
+            const int64_t ne2 = dst->ne[2];
+            const int64_t ne3 = dst->ne[3];
+            const uint32_t tpb = ne0 <= 64 ? 64 : (ne0 <= 128 ? 128 : CUDA_CONCAT_BLOCK_SIZE);
+            const dim3 grid(std::min<int64_t>(ne2, 65535), std::min<int64_t>(ne3, 65535), 1);
+            concat_dim2_row_strided_ne1_1<uint4><<<grid, tpb, 0, stream>>>(
+                (const uint4 *) src0->data, (const uint4 *) src1->data, (uint4 *) dst->data,
+                ne0, src0->ne[2], ne2, ne3,
+                src0->nb[2] / sizeof(uint4), src0->nb[3] / sizeof(uint4),
+                src1->nb[2] / sizeof(uint4), src1->nb[3] / sizeof(uint4),
+                dst->nb[2]  / sizeof(uint4), dst->nb[3]  / sizeof(uint4));
             return;
         }
     }

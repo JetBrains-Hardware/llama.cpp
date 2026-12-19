@@ -549,6 +549,22 @@ In `src/models/deepseek41.cpp:1102-1120`, sparse gathered attention repeated `ra
 - Recorded realistic single-turn (T1-only) `dspark` scaling across `k=1..6` on `req_50k.json` (`24.77 t/s` no-draft -> `30.21 t/s` old `-cmoed n=3` -> `36.80 t/s` GPU `dspark n=5 p_min=0.55`) and `req_32k.json` (`29.85 -> 39.50 -> 40.79 t/s`).
 - Recorded 100% VRAM hit-rate floor diagnostic (`LLAMA_MOE_FORCE_HIT=1`, `0` misses): `k=1 cs=0.0` takes `16.12 ms/step` (~38-42% HBM3e), `k=1 cs=0.45` takes `20.38 ms/step`, `k=6 cs=0.45` doubles to `32.92 ms/step` (`FLASH_ATTN_EXT` 3x `2.00 -> 6.02 ms`, `MUL_MAT_ID` `4.49 -> 8.81 ms` with 80 `ffn_moe_down` ops/step, empty CPU-split overhead `+7.25 ms/step`).
 
+---
+
+## Commit 32: Zero-copy `comp_k` view and vectorized strided `dim=2` CUDA `concat` (`src/models/deepseek41.cpp`, `ggml/src/ggml-cuda/concat.cu`)
+
+### Problem
+In the `use_kv_rows` / dense attention branch of `deepseek41.cpp:1120-1139`, `comp_k` (a `[512, 1, n_comp, 1]` view of `comp_all` with stride 640) called `ggml_cont(ctx0, comp_k)` on all 38 compressed layers before `ggml_concat(ctx0, raw_k, comp_k, 2)`, copying `21.3 MiB` 38 times (`~1.82 GB/step` HBM3e at 43.6k ctx). Removing `ggml_cont` alone fell back to scalar `uint16_t` `concat_cuda`.
+
+### Changes
+- `src/models/deepseek41.cpp`: removed redundant `ggml_cont(ctx0, comp_k)` when `comp_k->type == raw_k->type` (passing the strided view directly to `ggml_concat`).
+- `ggml/src/ggml-cuda/concat.cu`: added zero-division `concat_dim2_row_strided_ne1_1<uint4>` fast path for 16-byte-aligned `dim == 2, ne[1] == 1` strided views.
+
+### Measurements (realistic single-turn T1, GPU-resident `dspark_exp_q2k`, `17,164 MiB` cache, `n_max=5`, `p_min=0.55`, `cs=0.45`)
+- `req_32k.json` T1 (28.5k ctx, 512 tok): decode `40.79 -> 41.16 t/s` (`12,527 -> 12,416 ms`, `-0.75 ms/step`), prefill `1864.0 -> 1875.3 t/s` (`-92 ms`).
+- `req_50k.json` T1 (43.6k ctx, 146 tok): decode `36.80 -> 36.89 t/s` (`3,940 -> 3,931 ms`), prefill `1943.0 -> 1976.3 t/s` (`-379 ms`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.057666`, `mean_lp_diff=0.001928`.
+
 
 
 
