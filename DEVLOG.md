@@ -610,6 +610,12 @@ In `ggml_cuda_fattn_mma_get_config_ampere` (`fattn-mma-f16.cuh:87-90`, used by R
 - `req_32k.json` T1 without `--spec-draft-n-max` (`--spec-draft-p-min 0.55` only): automatically defaulted `n_max` `3 -> 5`, matching explicit `--spec-draft-n-max 5` (`pp=1912.9 t/s`, `tg=40.38 t/s`, `acc=355/466 = 76.2%`, `mean_acc=3.52`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.102183`, `mean_lp_diff=0.003423` (`pp=3386.7 t/s`, `tg=21.33 t/s`).
 
+---
+
+## Commit 36: Update `PASSDOWN-decode.md` with Commits 34-35, negative results, and #1/#2/#3 handoff (`PASSDOWN-decode.md`)
+
+- Recorded Commits 34 (`6fbca18be`, `DKQ=512, DV=512` MMA FlashAttention + `V_is_K_view`: `1.62x` faster decode FA, `1.54x` faster prefill FA, `41.69 t/s` peak on `req_32k.json` T1) and 35 (`8c60f563b`, default `--spec-draft-n-max` to `dflash.block_size=5` for anchor-first DSpark drafts), reverted CPU `MUL_MAT_ID` parallel `memset` regression, and detailed handoff for Priority #1 (CUDA graph recaptures), Priority #2 (dense `MUL_MAT` HBM3e utilization), and Priority #3 (`dspark` `IQ2_XS`/`IQ2_S` expert quantization with imatrix).
+
 
 
 
