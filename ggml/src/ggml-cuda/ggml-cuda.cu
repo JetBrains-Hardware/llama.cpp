@@ -5616,20 +5616,68 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     *total /= share_count;
 }
 
+struct ggml_cuda_reg_host_alias {
+    const char * base;
+    size_t       size;
+    const char * alias;
+};
+
+static std::mutex & ggml_cuda_reg_host_aliases_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::vector<ggml_cuda_reg_host_alias> & ggml_cuda_reg_host_aliases() {
+    static std::vector<ggml_cuda_reg_host_alias> v;
+    return v;
+}
+
+static const void * ggml_cuda_lookup_host_alias(const void * ptr, size_t size) {
+    const char * p = (const char *) ptr;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_reg_host_aliases_mutex());
+        for (const auto & e : ggml_cuda_reg_host_aliases()) {
+            if (p >= e.base && p + size <= e.base + e.size) {
+                return e.alias + (p - e.base);
+            }
+        }
+    }
+    void * alias = nullptr;
+    if (cudaHostGetDevicePointer(&alias, const_cast<void *>(ptr), 0) == cudaSuccess && alias != nullptr) {
+        return alias;
+    }
+    (void) cudaGetLastError();
+    return nullptr;
+}
+
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     if (!ggml_cuda_register_host_enabled()) {
         return false;
     }
 
 #if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
-    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    bool mapped = false;
+    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+    if (err == cudaSuccess) {
+        mapped = true;
+    } else {
+        (void) cudaGetLastError();
+        err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    }
     if (err != cudaSuccess) {
-        // clear the error
-        (void)cudaGetLastError();
-
+        (void) cudaGetLastError();
         GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return false;
+    }
+    if (mapped) {
+        void * alias = nullptr;
+        if (cudaHostGetDevicePointer(&alias, buffer, 0) == cudaSuccess && alias != nullptr) {
+            std::lock_guard<std::mutex> lock(ggml_cuda_reg_host_aliases_mutex());
+            ggml_cuda_reg_host_aliases().push_back({ (const char *) buffer, size, (const char *) alias });
+        } else {
+            (void) cudaGetLastError();
+        }
     }
     return true;
 #else
@@ -5744,10 +5792,17 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_reg_host_aliases_mutex());
+        auto & v = ggml_cuda_reg_host_aliases();
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const ggml_cuda_reg_host_alias & e) {
+            return e.base == (const char *) buffer;
+        }), v.end());
+    }
+
     cudaError_t err = cudaHostUnregister(buffer);
     if (err != cudaSuccess) {
-        // clear the error
-        (void)cudaGetLastError();
+        (void) cudaGetLastError();
     }
 }
 
@@ -6902,10 +6957,75 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 #endif
 }
 
+static bool ggml_backend_cuda_h2d_batch_async(
+        ggml_backend_t backend,
+        void * const * dsts,
+        const void * const * srcs,
+        const size_t * sizes,
+        size_t n) {
+    if (n == 0) {
+        return true;
+    }
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_H2D_BATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    static bool batch_ok = true;
+    constexpr size_t cap = 128;
+    if (enabled && batch_ok && n >= 2 && n <= cap) {
+        void * d[cap];
+        const void * s[cap];
+        size_t b[cap];
+        bool all_aliased = true;
+        for (size_t i = 0; i < n; ++i) {
+            const void * alias = ggml_cuda_lookup_host_alias(srcs[i], sizes[i]);
+            if (alias == nullptr) {
+                all_aliased = false;
+                break;
+            }
+            d[i] = dsts[i];
+            s[i] = alias;
+            b[i] = sizes[i];
+        }
+        if (all_aliased) {
+            cudaMemcpyAttributes attr = {};
+            attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+#if CUDART_VERSION >= 13040
+            attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+#endif
+            size_t attr_idx = 0;
+            cudaError_t err = cudaMemcpyBatchAsync(d, s, b, n, &attr, &attr_idx, 1, stream);
+            if (err == cudaSuccess) {
+                return true;
+            }
+            batch_ok = false;
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: cudaMemcpyBatchAsync failed (%s), falling back to cudaMemcpyAsync\n",
+                __func__, cudaGetErrorString(err));
+        }
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        CUDA_CHECK(cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyHostToDevice, stream));
+    }
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
         return (void *)ggml_backend_cuda_copy_regions_async;
+    }
+    if (strcmp(name, "ggml_backend_h2d_batch_async") == 0) {
+        return (void *)ggml_backend_cuda_h2d_batch_async;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

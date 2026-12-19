@@ -1483,16 +1483,33 @@ struct llama_moe_cache::impl {
             }
         }
 
-        void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched) {
+        using h2d_batch_fn_t = bool (*)(ggml_backend_t, void * const *, const void * const *, const size_t *, size_t);
+
+        void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched, h2d_batch_fn_t batch_fn = nullptr) {
             ensure_queue(backend);
             // The gate, scales and slot map are now enqueued. Give them PCIe priority.
             if (queue) {
                 ggml_backend_event_record(start.get(), backend);
                 ggml_backend_event_wait(queue.get(), start.get());
             }
-            for (int i = 0; i < count; ++i) {
-                const auto & p = parts[i];
-                ggml_backend_tensor_set_async(queue ? queue.get() : backend, bank, p.src, p.offset, p.size);
+            ggml_backend_t target = queue ? queue.get() : backend;
+            bool batched = false;
+            if (batch_fn != nullptr && count >= 2 && bank != nullptr && bank->data != nullptr) {
+                void * dsts[max_parts];
+                const void * srcs[max_parts];
+                size_t sizes[max_parts];
+                for (int i = 0; i < count; ++i) {
+                    dsts[i]  = (char *) bank->data + parts[i].offset;
+                    srcs[i]  = parts[i].src;
+                    sizes[i] = parts[i].size;
+                }
+                batched = batch_fn(target, dsts, srcs, sizes, (size_t) count);
+            }
+            if (!batched) {
+                for (int i = 0; i < count; ++i) {
+                    const auto & p = parts[i];
+                    ggml_backend_tensor_set_async(target, bank, p.src, p.offset, p.size);
+                }
             }
             count = 0;
             if (queue) {
@@ -1718,6 +1735,8 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, ggml_tensor *> resident;
 
     std::vector<int32_t> ids;
+    ggml_tensor * ids_pin = nullptr;
+    down_dma::h2d_batch_fn_t h2d_batch_fn = nullptr;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -2155,17 +2174,29 @@ struct llama_moe_cache::impl {
                 devices[id].ctx = init_ctx(n_tensors[id]);
             }
         }
-        ctx_host  = init_ctx(n_tensors_host);
+        ctx_host  = init_ctx(n_tensors_host + 1);
         ctx_views = init_ctx(2);
 
         scalar_scales.clear();
 
         if (devices.size() == 1) {
             dma.init(model, devices[0].backend);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
+            if (reg != nullptr) {
+                h2d_batch_fn = (down_dma::h2d_batch_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_h2d_batch_async");
+            }
         }
 
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        if (devices.size() == 1) {
+            if (ggml_backend_buffer_type_t pinned = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[0].backend))) {
+                buft_host = pinned;
+            }
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
+        ids_pin = ggml_new_tensor_1d(ctx_host.get(), GGML_TYPE_I32, 512);
+        ggml_format_name(ids_pin, "moe_cache.ids_pin");
+        buf_host_size += GGML_PAD(ggml_nbytes(ids_pin), alignment_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -3441,8 +3472,16 @@ struct llama_moe_cache::impl {
         const bool do_prof = prof_dec && n_tokens >= 2 && n_tokens <= 16;
         const int64_t t_c0 = do_prof ? ggml_time_us() : 0;
 
-        ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        const size_t n_sel = (size_t) ggml_nelements(sel);
+        const bool use_ids_pin = ids_pin != nullptr && ids_pin->data != nullptr && n_sel <= (size_t) ggml_nelements(ids_pin);
+        int32_t * ids_dst = nullptr;
+        if (use_ids_pin) {
+            ids_dst = (int32_t *) ids_pin->data;
+        } else {
+            ids.resize(n_sel);
+            ids_dst = ids.data();
+        }
+        ggml_backend_tensor_get_async(backend, sel, ids_dst, 0, ggml_nbytes(sel));
 
         static thread_local std::vector<int32_t> pf_ids;
         static thread_local std::vector<moe_cache_lru::fill> pf_fills;
@@ -3457,6 +3496,10 @@ struct llama_moe_cache::impl {
         const int64_t t_c1 = do_prof ? ggml_time_us() : 0;
         ggml_backend_synchronize(backend);
         const int64_t t_c2 = do_prof ? ggml_time_us() : 0;
+
+        if (use_ids_pin) {
+            ids.assign(ids_dst, ids_dst + n_sel);
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -3493,6 +3536,14 @@ struct llama_moe_cache::impl {
         const int64_t t_c4 = do_prof ? ggml_time_us() : 0;
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        static thread_local std::vector<void *>       h2d_dsts;
+        static thread_local std::vector<const void *> h2d_srcs;
+        static thread_local std::vector<size_t>       h2d_sizes;
+        h2d_dsts.clear();
+        h2d_srcs.clear();
+        h2d_sizes.clear();
+        const bool use_h2d_batch = h2d_batch_fn != nullptr && !reader;
+
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             if (ip == 1 && src == l.slot_map && !fills.empty() &&
@@ -3521,6 +3572,10 @@ struct llama_moe_cache::impl {
                 if (defer && t == bank && dma.count < down_dma::max_parts) {
                     dma.bank = bank;
                     dma.parts[dma.count++] = { data, offset, size };
+                } else if (use_h2d_batch && b == backend && t == bank && bank->data != nullptr) {
+                    h2d_dsts.push_back((char *) bank->data + offset);
+                    h2d_srcs.push_back(data);
+                    h2d_sizes.push_back(size);
                 } else {
                     send(b, t, data, offset, size);
                 }
@@ -3562,7 +3617,17 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
-        ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[l.owner], 0, ggml_nbytes(l.slot_map));
+        if (use_h2d_batch && !h2d_dsts.empty() && dst->data != nullptr) {
+            h2d_dsts.push_back(dst->data);
+            h2d_srcs.push_back(g.lru.slot_map[l.owner]);
+            h2d_sizes.push_back(ggml_nbytes(l.slot_map));
+            h2d_batch_fn(backend, h2d_dsts.data(), h2d_srcs.data(), h2d_sizes.data(), h2d_dsts.size());
+        } else {
+            if (!h2d_dsts.empty()) {
+                h2d_batch_fn(backend, h2d_dsts.data(), h2d_srcs.data(), h2d_sizes.data(), h2d_dsts.size());
+            }
+            ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[l.owner], 0, ggml_nbytes(l.slot_map));
+        }
 
         if (do_prof) {
             const int64_t t_c5 = ggml_time_us();
@@ -4559,7 +4624,7 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     const bool handled = pimpl->copy(backend, src, dst, graph);
     const bool had_dma = pimpl->dma.count > 0;
     if (had_dma) {
-        pimpl->dma.submit(backend, graph, sched);
+        pimpl->dma.submit(backend, graph, sched, pimpl->h2d_batch_fn);
     }
     if (pimpl->next_pf.count) {
         pimpl->next_pf.submit(backend, pimpl->dma, had_dma);

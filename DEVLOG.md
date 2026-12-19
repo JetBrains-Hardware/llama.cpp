@@ -459,6 +459,23 @@ Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1` + `LLAMA_MOE_CACHE_DEVICE=1`, `vram_rec
 
 - Recorded Commits 19–23 (`35.13 t/s` T2, `30.26 t/s` T1, `64/64` parity), roofline napkin math (`28.5 ms` GPU floor, `32.3 GB/s` vs `56.8 GB/s` PCIe H2D), and next-session plan to study Strata sources (including historical DeepSeek branch).
 
+---
+
+## Commit 25: WDDM `cudaMemcpyBatchAsync` with device-alias lookup and pinned MoE slot/id staging (`ggml/src/ggml-cuda/ggml-cuda.cu`, `src/llama-moe-cache.cpp`)
+
+### Problem
+In `llama_moe_cache::copy()`, each missing expert issues 3 separate `cudaMemcpyAsync` calls (`gate`, `up`, `down`, ~3.25 MiB each) plus pageable `ids` D2H and pageable `slot_map` H2D, hitting only ~32.3 GiB/s on Windows WDDM vs ~38.2 GiB/s uncached DDR5 H2D peak. Previously, `cudaMemcpyBatchAsync` faulted on Windows WDDM because `cudaHostRegisterReadOnly` pointers have a different GPU-visible alias than their host address.
+
+### Changes
+- `ggml/src/ggml-cuda/ggml-cuda.cu`: Register host buffers with `cudaHostRegisterPortable | cudaHostRegisterMapped | cudaHostRegisterReadOnly` (fallback to `Portable | ReadOnly`), cache `(base, size, alias)` from `cudaHostGetDevicePointer` for O(1) offset translation, and expose `ggml_backend_h2d_batch_async` using CUDA 13+ `cudaMemcpyBatchAsync` (with CUDA 13.4 `cudaMemcpyFlagPreferOverlapWithCompute`, opt-out via `GGML_CUDA_H2D_BATCH=0`, clean fallback to `cudaMemcpyAsync`).
+- `src/llama-moe-cache.cpp`: Allocate `buf_host` (`slot_map`, `ids_pin`) with pinned `ggml_backend_dev_host_buffer_type` on single-GPU setups; batch per-layer `gate+up+slot_map` H2D on the main stream and `down` H2D on `dma.queue` via `ggml_backend_h2d_batch_async`.
+
+### Measurements (`req_50k.json`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache)
+- `cpu_share=0.00` (pure PCIe H2D): T1 `27.53 -> 29.04 t/s` (`+5.5%`), T2 `31.88 -> 34.55 t/s` (`+8.4%`, verify `83.07 -> 75.8 ms/step`, `-7.3 ms/step`); `up_submit` `1.52 -> 0.55 ms`, `sel_get` `0.82 -> 0.33 ms`; effective PCIe H2D `32.3 -> ~36.9 GiB/s` (near `38.2 GiB/s` uncached DDR5 peak).
+- `cpu_share=0.45`: T2 `35.09 t/s` (unchanged because `cpu_run` 38.2 ms is now the longer pole).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745`.
+
+
 
 
 
