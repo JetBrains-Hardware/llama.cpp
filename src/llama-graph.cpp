@@ -1179,6 +1179,19 @@ static void dsv4_set_kq_mask(
         return;
     }
 
+    if (dst->type == GGML_TYPE_I32) {
+        GGML_ASSERT(n_stream > 0 && n_tokens%n_stream == 0);
+        GGML_ASSERT(dst->ne[0] == 2 && dst->ne[1] == (int64_t) n_tokens/n_stream && dst->ne[2] == 1 && dst->ne[3] == n_stream);
+        GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
+        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+        int32_t * data = (int32_t *) dst->data;
+        for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
+            data[2*i + 0] = 0;
+            data[2*i + 1] = std::clamp<int32_t>(plan.n_visible[i], 0, (int32_t) plan.n_kv);
+        }
+        return;
+    }
+
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
     GGML_ASSERT(n_stream > 0);
     GGML_ASSERT(n_tokens%n_stream == 0);
@@ -1376,7 +1389,7 @@ static bool dsv4_can_reuse_kq_mask(
     GGML_ASSERT(n_stream > 0);
 
     return t != nullptr &&
-           t->ne[0] == plan.n_kv &&
+           t->ne[0] == (t->type == GGML_TYPE_I32 ? 2 : plan.n_kv) &&
            t->ne[1] == (int64_t) n_tokens/n_stream &&
            t->ne[2] == 1 &&
            t->ne[3] == n_stream;
@@ -1437,13 +1450,20 @@ static void dsv4_build_comp_inputs(
     inp.state_write_idxs = dsv4_build_input_1d(ctx, GGML_TYPE_I64, plan.state_write_idxs.size(), std::string("dsv4_") + name + "_state_write_idxs");
     inp.state_write_pos = dsv4_build_input_1d(ctx, GGML_TYPE_I32, plan.state_write_pos.size(), std::string("dsv4_") + name + "_state_write_pos");
 
+    inp.n_kv = plan.n_kv;
     if (plan.n_kv > 0) {
         const int64_t n_tokens = (int64_t) plan.n_visible.size();
 
         GGML_ASSERT(n_stream > 0);
         GGML_ASSERT(n_tokens%n_stream == 0);
 
-        inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+        static const bool compact_env = getenv("LLAMA_DSV4_COMPACT_MASK") == nullptr || atoi(getenv("LLAMA_DSV4_COMPACT_MASK")) != 0;
+        const bool use_compact = compact_env && !plan.pool && cparams.flash_attn && n_tokens > 32;
+        if (use_compact) {
+            inp.kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, n_tokens/n_stream, 1, n_stream);
+        } else {
+            inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+        }
         ggml_set_input(inp.kq_mask);
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
     }

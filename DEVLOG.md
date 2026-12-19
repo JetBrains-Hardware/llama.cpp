@@ -210,6 +210,32 @@ Even after Commit 6 parallelized `dsv4_set_kq_mask`, `llm_graph_input_dsv4::set_
   - Total mask fill across 41.5k prompt: `1,163 ms -> 295 ms` (**-868 ms, 3.9x faster**).
 - Ubatch 2 (`16,384` tok): `set_inputs = 319.2 ms` (down from `1,303 ms` originally), total `4,173.0 ms` -> **`3,926.2 tok/s` steady-state** (`3,030.9 tok/s` overall across 41,565 tok in `13.71 s`).
 
+---
+
+## Commit 10: Compact `I32 [2, n_tokens]` range masks and query-chunked indexer/attention for 512k prefill (`ggml`, `src/llama-graph.{h,cpp}`, `src/models/deepseek41.cpp`)
+
+### Problem
+At `-c 524288` (512k context), `-ub 8192` OOM'd trying to allocate `31,573 MiB` (`-ub 16384` wanted `56,126 MiB`), forcing prefill down to `-ub 2048` (`1,071.9 tok/s`, `411.9 s` for 441.5k tokens). Root causes:
+1. `inp_csa/hca/lid.kq_mask` allocated full 2D `F16 [n_kv, n_tokens]` masks (`34.4 GiB` at 512k x 16k) just to encode a single integer `n_visible[i]` per token.
+2. `ggml_lightning_indexer` disabled query chunking when `fused_idx` was true (`score = F32 [n_comp, n_tok]`, up to `17.2 GiB`).
+3. Dense `build_top_k_mask` + `ggml_concat` + `build_attn_mha` materialized full `[n_raw + n_comp, nt]` masks without query chunking or per-chunk `ggml_build_forward_expand()` lifetime boundaries.
+
+### Changes
+- Added `ggml_top_k_mask_range()` (`ggml/include/ggml.h`, `ggml/src/ggml.c`) and `m_range` template path in `ggml/src/ggml-cuda/top-k-mask.cu` to accept `I32 [2, n_tokens]` `[lo, hi)` range masks directly on CUDA.
+- In `dsv4_build_comp_inputs()` / `dsv4_set_kq_mask()` (`src/llama-graph.{h,cpp}`), emit `I32 [2, n_tokens]` range masks (128 KB instead of 34.4 GB) for prefill (`n_tokens > 32`, `!plan.pool`, `flash_attn`, disable via `LLAMA_DSV4_COMPACT_MASK=0`).
+- In `src/models/deepseek41.cpp`, enabled `fused_idx` on `I32` masks, chunked `ggml_lightning_indexer` (`<= 512 MiB` score buffer) and dense `build_attn_mha` (`<= 512 MiB` mask buffer), with `ggml_build_forward_expand()` per chunk so `ggml_gallocr` reuses chunk buffers immediately.
+
+### Parity & Measurements
+- **Bit-exact parity (`req_50k.json`, 41,565 tok, `-c 65536 -b 65536 -ub 16384`, `temp=0.0`, 64 generated tok):**
+  - `LLAMA_DSV4_COMPACT_MASK=0`: `2,604.7 tok/s` (`15.96 s`)
+  - `LLAMA_DSV4_COMPACT_MASK=1`: **`3,222.9 tok/s`** (`12.90 s`, **+23.7%**)
+  - **Parity:** `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.000000`, `mean_lp_diff=0.000000`.
+- **512k context prefill (`441,521` tokens, `-c 524288 -b 65536`, `--ctx-checkpoints 0`, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1, DEPTH=2`, no DSpark):**
+  - `-ub 8192` compute buffer: `31,573 MiB (OOM) -> 8,655 MiB` (**-22.9 GiB**).
+  - Overall 441,521 tok: `1,071.9 tok/s (411.9 s, ub=2048)` -> **`2,195.2 tok/s (201.1 s, ub=8192)`** (**2.05x faster**; `3,539 tok/s` at 16k, `2,468` at 64k, `2,155` at 128k, `1,802` at 256k, `1,682` at 424k).
+  - *(Note: `-ub 16384` at `-c 524288` also dropped from `56,126 MiB -> 14,517 MiB` and ran at `3,856 tok/s` at 32k / `2,126 tok/s` at 256k / `1,893 tok/s` at 320k, hitting a WDDM OOM at ~384k inside `cand_pin`.)*
+
+
 
 
 

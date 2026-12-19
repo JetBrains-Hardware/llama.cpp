@@ -7056,6 +7056,30 @@ struct ggml_tensor * ggml_top_k_mask(
     return result;
 }
 
+struct ggml_tensor * ggml_top_k_mask_range(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mask_range,
+        struct ggml_tensor  * top_k,
+        int64_t               n_kv,
+        enum ggml_type        dst_type) {
+    GGML_ASSERT(mask_range->type == GGML_TYPE_I32 && mask_range->ne[0] == 2);
+    GGML_ASSERT(mask_range->nb[0] == ggml_type_size(GGML_TYPE_I32));
+    GGML_ASSERT(dst_type == GGML_TYPE_F16 || dst_type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(top_k->ne[1] % mask_range->ne[1] == 0 && top_k->ne[2] % mask_range->ne[2] == 0 && top_k->ne[3] % mask_range->ne[3] == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, dst_type, n_kv, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = mask_range;
+    result->src[1] = top_k;
+    result->src[2] = NULL;
+    result->src[3] = NULL;
+    result->src[4] = NULL;
+
+    return result;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 struct ggml_hash_set ggml_hash_set_new(size_t size) {

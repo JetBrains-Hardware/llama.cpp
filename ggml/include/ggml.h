@@ -2670,6 +2670,13 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    GGML_API struct ggml_tensor * ggml_top_k_mask_range(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask_range,
+            struct ggml_tensor  * top_k,
+            int64_t               n_kv,
+            enum ggml_type        dst_type);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
