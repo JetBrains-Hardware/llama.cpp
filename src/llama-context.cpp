@@ -2106,6 +2106,10 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
 }
 
 void llama_context::layer_inp_dev_alloc() {
+    if (layer_inp_backend && ev_layer_inp_read && ev_layer_inp_read_recorded) {
+        ggml_backend_event_synchronize(ev_layer_inp_read.get());
+        ev_layer_inp_read_recorded = false;
+    }
     synchronize();
 
     layer_inp_dev     = nullptr;
@@ -2133,7 +2137,11 @@ void llama_context::layer_inp_dev_alloc() {
     };
     ctx_layer_inp_dev.reset(ggml_init(params));
 
-    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
+    const uint32_t n_rows = (moe_prefill_borrow && !moe_prefill_borrow_active)
+        ? std::min<uint32_t>(cparams.n_batch, 64u)
+        : cparams.n_batch;
+
+    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, n_rows);
     ggml_set_name(layer_inp_dev, "layer_inp_dev");
 
     layer_inp_dev_dev = model.dev_output();
@@ -3257,6 +3265,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache->vram_lend();
             moe_cache_lent = std::move(moe_cache);
             moe_prefill_borrow_active = true;
+            if (cparams.embeddings_layer_inp_dev) {
+                layer_inp_dev_alloc();
+            }
             sched.reset();
             sched_need_reserve = true;
             sched_reserve();
@@ -3264,6 +3275,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             synchronize();
             gf_res_prev_active = nullptr;
             moe_prefill_borrow_active = false;
+            if (cparams.embeddings_layer_inp_dev) {
+                layer_inp_dev_alloc();
+            }
             sched.reset();
             sched_need_reserve = true;
             sched_reserve();

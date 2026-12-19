@@ -4197,7 +4197,10 @@ static void common_speculative_size_block_ubatch(const common_params & params, c
         return;
     }
     // the blocks of every sequence in one ubatch (block + 1 rows covers the anchor of the DFlash variants)
-    const int64_t n_ubatch = std::max<int64_t>(64, (int64_t) std::max(1, params.n_parallel)*(block + 1));
+    // when draft weights are overridden to host/CPU (e.g. -cmoed), keep the floor at 8 so sched_reserve()
+    // does not allocate a full CPU-to-GPU expert copy buffer (~500-800 MiB) in VRAM for unused n_ubatch=64
+    const int64_t floor_ub = params.speculative.draft.tensor_buft_overrides.empty() ? 64 : 8;
+    const int64_t n_ubatch = std::max<int64_t>(floor_ub, (int64_t) std::max(1, params.n_parallel)*(block + 1));
     if (n_ubatch < (int64_t) cparams.n_ubatch) {
         LOG_INF("%s: draft n_ubatch = %d (block %d, %d sequences), set --spec-draft-n-ubatch to override\n",
                 __func__, (int) n_ubatch, (int) block, std::max(1, params.n_parallel));

@@ -349,6 +349,24 @@ In Commit 13, `ggml_cuda_lightning_indexer_cublas` chunked only over `t0` with `
   - Overall 441,521 tok: `150.76 s (2,928.6 tok/s)` -> **`145.77 s (3,028.9 tok/s)`** (**-4.99 s / +3.4%**, **-21.33 s / +14.6%** over `08d453c66`, **2.83x faster** than the `411.9 s` baseline!).
   - Late ubatches: 384k `6,875 ms -> 6,307 ms` (**-568 ms**), 416k `6,058 ms -> 5,827 ms (2,758 tok/s)`, 441.5k `7,192 ms -> 6,629 ms` (**-563 ms**).
 
+---
+
+## Commit 17: Reclaim decode VRAM from `layer_inp_dev` and `-cmoed` draft compute buffer (`src/llama-context.cpp`, `common/speculative.cpp`)
+
+### Problem
+1. `layer_inp_dev_alloc()` sized the target->draft hidden-state device buffer to `[n_layer_inp * n_embd, cparams.n_batch]` permanently (`480 MiB` at `-b 8192`, `3,840 MiB` at `-b 65536`), even though decode/DSpark verify only writes `<= 8` rows. At `-b 65536` with DSpark enabled, this pushed 32 GiB VRAM into WDDM shared-RAM spill (`vram_reclaim` 2.2 s, decode collapsed to `12.75 tok/s`).
+2. `common_speculative_size_block_ubatch()` floored `draft n_ubatch` at `64` even when `--spec-draft-cpu-moe` (`-cmoed`) / tensor overrides placed draft MoE experts on CPU. During `sched_reserve()` at `n_ubatch = 64`, `ggml_backend_sched` assigned `MUL_MAT_ID` to CUDA0 and permanently reserved a full expert copy buffer (`494 MiB` for Q2_K, `787 MiB` for MXFP4) in VRAM even though block-5 drafting runs on CPU.
+
+### Changes
+- `src/llama-context.cpp`: Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1`, size `layer_inp_dev` to `min(n_batch, 64)` (`3.75 MiB`) during decode, growing to `n_batch` on prefill entry (while MoE cache VRAM is lent) and shrinking back to `3.75 MiB` before `vram_reclaim()` (synchronizing `ev_layer_inp_read` before reallocation).
+- `common/speculative.cpp`: When `params.speculative.draft.tensor_buft_overrides` is non-empty, use a floor of `8` instead of `64` in `common_speculative_size_block_ubatch()`.
+
+### Measurements (`req_50k.json`, `-c 65536 -fa on -t 16`, `dspark_exp_q2k` + `-cmoed`, `PIN_FRAC=0.82`, `DOWN_DMA=1`, `PREFILL_BORROW=1`, `cpu_share=0.35`)
+- `layer_inp_dev`: `480 MiB -> 3.75 MiB` (`-b 8192`), `3,840 MiB -> 3.75 MiB` (`-b 65536`).
+- Draft `CUDA0 compute buffer`: `494.35 MiB -> 11.04 MiB` (`-483.3 MiB` freed; `-775.8 MiB` for `mxfp4`).
+- Decode MoE cache expanded `20,479 -> 21,458 MiB` (`hit=69.8%`, `1,536 MiB/step`) at identical `31.2 GiB` VRAM; `-b 65536 -ub 16384` now prefills at **`3,228 tok/s` (13.49 s)** without WDDM spill during decode.
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.001745`.
+
 
 
 
