@@ -406,6 +406,21 @@ Decode profiling showed `host_sync = 16.97-20.61 ms/step` (and `41.21 ms/step` i
 - `cpu_share` sweep with `host_sync=0`: `0.00` (`83.07 ms`, `31.88 t/s`), `0.20` (`82.47 ms`, `32.68 t/s`), `0.25` (`79.05 ms`, `32.71 t/s`), `0.35` (`78.39 ms`, `34.17 t/s`), **`0.45` (`75.34 ms`, T1 `30.31 t/s`, T2 `34.38 t/s`)**, `0.55` (`75.80 ms`, `32.32 t/s`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.001745`.
 
+---
+
+## Commit 20: Flush Windows WDDM CUDA stream before CPU splits (`GGML_SCHED_WDDM_FLUSH`) (`ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-backend.cpp`)
+
+### Problem
+On Windows WDDM, CUDA kernel/H2D submissions are batched in user-mode command buffers; when the scheduler immediately enters a synchronous CPU expert split (`cpu_run`, ~0.8-1.0 ms/layer), GPU FFN + H2D work can sit queued until WDDM's batch timer fires.
+
+### Changes
+- `ggml/src/ggml-cuda/ggml-cuda.cu`: Exposed `ggml_backend_flush` backend proc calling `cudaStreamQuery(cuda_ctx->stream())`.
+- `ggml/src/ggml-backend.cpp`: Invokes `ggml_backend_flush` right after launching a GPU split when the next split runs on CPU (default ON on `_WIN32`, override with `GGML_SCHED_WDDM_FLUSH=0|1`).
+
+### Measurements (`req_50k.json`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache, `cpu_share=0.45`)
+- T2 (512 tok): `34.38 t/s (14,863 ms)` -> **`34.58 t/s (14,775 ms)`** with profiler enabled, **`35.13 t/s (14,545 ms, 28.41 ms/tok)`** clean (`T1 = 30.26 t/s`, `75.27 ms/step` verify).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.001745`.
+
 
 
 

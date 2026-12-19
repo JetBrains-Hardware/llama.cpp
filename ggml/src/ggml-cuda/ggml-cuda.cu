@@ -3601,6 +3601,14 @@ static bool ggml_backend_cuda_set_tensors_async(ggml_backend_t backend, int n, g
     return ggml_cuda_input_batch_set(*cuda_ctx, n, tensors, data, sizes);
 }
 
+static void ggml_backend_cuda_flush(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    (void) cudaStreamQuery(cuda_ctx->stream());
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -6779,6 +6787,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_set_tensors_async") == 0) {
         return (void *)ggml_backend_cuda_set_tensors_async;
+    }
+    if (strcmp(name, "ggml_backend_flush") == 0) {
+        return (void *)ggml_backend_cuda_flush;
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;

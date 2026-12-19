@@ -3460,6 +3460,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
+        // WDDM command-buffer flush right before a CPU split so GPU H2D + FFN starts immediately
+        static const bool wddm_flush = [] {
+            const char * e = getenv("GGML_SCHED_WDDM_FLUSH");
+#ifdef _WIN32
+            return e == NULL || atoi(e) != 0;
+#else
+            return e != NULL && atoi(e) != 0;
+#endif
+        }();
+        if (wddm_flush && split_backend_id != sched->n_backends - 1 &&
+                split_id + 1 < sched->n_splits && splits[split_id + 1].backend_id == sched->n_backends - 1) {
+            typedef void (*ggml_backend_flush_t)(ggml_backend_t);
+            static thread_local ggml_backend_t cached_fb = nullptr;
+            static thread_local ggml_backend_flush_t cached_ffn = nullptr;
+            if (cached_fb != split_backend) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);
+                ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                cached_ffn = reg ? (ggml_backend_flush_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_flush") : nullptr;
+                cached_fb = split_backend;
+            }
+            if (cached_ffn) {
+                cached_ffn(split_backend);
+            }
+        }
+
         // the slot can be refilled once this split has been computed
         if (pf_split) {
             ggml_backend_event_record(sched->pf[split_backend_id].retire[pf_slot], split_backend);
