@@ -10,6 +10,7 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ## Rules
 
+- Every change must be an atomic change with its own separate commit and a corresponding entry in `DEVLOG.md` (problem, changes, measurements, and parity).
 - Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
 - **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.

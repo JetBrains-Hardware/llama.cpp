@@ -447,6 +447,12 @@ Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1` + `LLAMA_MOE_CACHE_DEVICE=1`, `vram_rec
 - `cpu_share=0.00` regression across 4 windows fits `28.5 ms (CUDA-graphed GPU compute floor) + Upload_MiB / 32.3 GB/s` to within `0.8 ms`: effective fragmented MoE PCIe H2D bandwidth is `32.3 GB/s` (vs `56.8 GB/s` contiguous peak), while CUDA graphs hit `99.4%` (`gpu_launch = 1.6 ms/step`) and Engram NVMe gather is only `0.4-1.2 ms/step`.
 - Top GPU compute ops (`GGML_CUDA_PROF_OPS=2`): `MUL_MAT` 26.0%, `MUL_MAT_ID` 17.6%, `CONCAT+REPEAT` 14.2% (from `raw_k` repeat+concat in `deepseek41.cpp:1117-1120`), `FLASH_ATTN_EXT` 10.4%, `DSV4_HC_*` 8.6%, `TOP_K` 1.8%, `LIGHTNING_INDEXER` 0.9%.
 
+---
+
+## Commit 23: Add atomic commit and `DEVLOG.md` rule to `AGENTS.md` (`AGENTS.md`)
+
+- Added rule to `AGENTS.md` requiring every change to be an atomic commit with a corresponding `DEVLOG.md` entry.
+
 
 
 
