@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 static thread_local int  llama_kv_cache_global_rows_depth      = 0;
@@ -2491,7 +2492,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
-        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+        auto run_row = [&](uint32_t ii, bool prev, uint32_t srct, std::vector<uint32_t> & idxs, bool build_idxs) {
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -2510,31 +2511,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             const uint64_t idst = n_kv*i;
 
-            // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
-            // the only cells that could change are the ones that are with similar positions as the
-            //   ones in the batch (i.e. due to causal masking, SWA, etc.)
-            // keep track of those cells and shortcut the loop to save time
-            // note: this optimization is not compatible with Alibi position encoding
-            // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
-            bool prev = false;
-
-            auto & idxs = seq_idxs[seq_id];
-
-            if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
-
-                    const uint64_t idst_prev = n_kv*srct;
-
-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
-
-                    prev = true;
-                } else {
-                    idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
-
-                    seq_srct[seq_id] = i;
-                }
+            if (!alibi && prev) {
+                const uint64_t idst_prev = n_kv*srct;
+                std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
             }
 
             for (uint32_t jj = 0; jj < n_kv; ++jj) {
@@ -2542,14 +2521,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 uint32_t c = jj;
 
                 // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
-                    if (prev) {
-                        if (jj >= idxs.size()) {
-                            break;
-                        }
-
-                        c = idxs[jj];
+                if (!alibi && prev) {
+                    if (jj >= idxs.size()) {
+                        break;
                     }
+
+                    c = idxs[jj];
                 }
 
                 // cell of the column, negative for padding
@@ -2566,12 +2543,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
-                    if (!prev) {
-                        // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
-                            idxs.push_back(c);
-                        }
+                if (!alibi && build_idxs) {
+                    // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
+                    if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        idxs.push_back(c);
                     }
                 }
 
@@ -2612,6 +2587,58 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 skip:
                 data[idst + c] = mask_drop;
             }
+        };
+
+        if (!alibi && ubatch->n_seqs_unq == 1 && n_tps > 64 && (int64_t) n_tps * n_kv >= (1ll << 20)) {
+            const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+            auto & idxs = seq_idxs[seq_id];
+            idxs.clear();
+            idxs.reserve(ubatch->n_tokens + n_swa + 32);
+            const uint32_t srct = s*n_tps;
+            run_row(0, false, srct, idxs, true);
+
+            const uint32_t n_tps_u = (uint32_t) n_tps;
+            const int n_thr = (int) std::min<uint32_t>(16u, std::max<uint32_t>(1u, (n_tps_u - 1u)/64u));
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr - 1);
+            const uint32_t rem = n_tps_u - 1u;
+            const uint32_t per = (rem + (uint32_t) n_thr - 1u)/(uint32_t) n_thr;
+            auto range_fn = [&](uint32_t i0, uint32_t i1) {
+                for (uint32_t ii = i0; ii < i1; ++ii) {
+                    run_row(ii, true, srct, idxs, false);
+                }
+            };
+            for (int t = 1; t < n_thr; ++t) {
+                const uint32_t i0 = 1u + (uint32_t) t * per;
+                const uint32_t i1 = std::min<uint32_t>(n_tps_u, i0 + per);
+                if (i0 < i1) {
+                    workers.emplace_back(range_fn, i0, i1);
+                }
+            }
+            range_fn(1u, std::min<uint32_t>(n_tps_u, 1u + per));
+            for (auto & w : workers) {
+                w.join();
+            }
+            continue;
+        }
+
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            auto & idxs = seq_idxs[seq_id];
+            bool prev = false;
+            uint32_t srct = i;
+            if (!alibi) {
+                if (seq_srct.find(seq_id) != seq_srct.end()) {
+                    srct = seq_srct[seq_id];
+                    prev = true;
+                } else {
+                    idxs.clear();
+                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    seq_srct[seq_id] = i;
+                }
+            }
+            run_row(ii, prev, srct, idxs, !prev);
         }
     }
 }

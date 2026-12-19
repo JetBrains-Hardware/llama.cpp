@@ -192,6 +192,25 @@ Even with parallel `dsv4` mask fill, `llm_graph_input_dsv41::set_input` still st
 | **Commit 8 (`-b 65536 -ub 16384`, no DSpark)** | **3,028.5 tok/s** | **13.72 s** | **471 ms (ub2), 183 ms (ub3)** *(Engram key=1-2 ms, upload=40-56 ms)* | **3,788 tok/s** |
 | Commit 8 (`-b 65536 -ub 8192`, with DSpark) | 2,095.8 tok/s | 19.83 s | **132-154 ms** (down from 544 ms; note `-b 65536` enlarges DSpark hookup buffer, use `-b 16384`/`32768` with DSpark) | 2,480 tok/s |
 
+---
+
+## Commit 9: Multi-thread `set_input_attn_mask_impl` across 16 threads (`src/llama-kv-cache.cpp`)
+
+### Problem
+Even after Commit 6 parallelized `dsv4_set_kq_mask`, `llm_graph_input_dsv4::set_input` still took 470-510 ms per 16k ubatch because `inp_raw->set_input()` called `llama_kv_cache::set_input_attn_mask_impl`, which filled all 16,384 x 16,896 mask elements on a single CPU thread.
+
+### Changes
+- Parallelized `set_input_attn_mask_impl()` in `src/llama-kv-cache.cpp`: for single-sequence non-alibi batches with `n_tps * n_kv >= 1M`, row 0 builds `seq_idxs` on the main thread and rows `1..n_tps-1` run across up to 16 threads in parallel (disjoint output slices, bit-identical).
+
+### Measurements (`req_50k.json`, 41,565 tokens, `-b 65536 -ub 16384`, `--ctx-checkpoints 0`, no DSpark, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1, DEPTH=2`)
+- `set_input[2]` (`llm_graph_input_dsv4` masks):
+  - Ubatch 1: `510.1 ms -> 100.3 ms` (**5.1x faster**)
+  - Ubatch 2: `470.4 ms -> 123.0 ms` (**3.8x faster**)
+  - Ubatch 3: `182.7 ms -> 71.5 ms` (**2.6x faster**)
+  - Total mask fill across 41.5k prompt: `1,163 ms -> 295 ms` (**-868 ms, 3.9x faster**).
+- Ubatch 2 (`16,384` tok): `set_inputs = 319.2 ms` (down from `1,303 ms` originally), total `4,173.0 ms` -> **`3,926.2 tok/s` steady-state** (`3,030.9 tok/s` overall across 41,565 tok in `13.71 s`).
+
+
 
 
 
