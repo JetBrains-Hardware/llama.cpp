@@ -640,6 +640,13 @@ On `req_32k.json` T1 with variable speculative verify batch size (`k=1..6`, `--s
 - `req_50k.json` T1 (43.6k ctx, 107 tok, `acc=80/102 = 78.4%`, `mean_acc=4.08`): `31.61 t/s` (`3.35 s`, `pp=1696.0 t/s`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.102183`, `mean_lp_diff=0.003423` (`pp=3461.1 t/s`, `tg=21.62 t/s`).
 
+---
+
+## Commit 38: Update `PASSDOWN-decode.md` with Commit 37 and #2/#3 handoff (`PASSDOWN-decode.md`)
+
+- Recorded Commit 37 (`4f2007192`, `ggml_gallocr` 8-slot LRU allocation plan cache: `sched_graph_realloc` `17 -> 3`, CUDA graph captures `3,115 -> 1,747`, `gpu_launch` `8.97 -> 5.16 ms/step`, `req_32k.json` T1 `41.52 - 41.53 t/s`, `64/64` parity) and updated handoff for Priority #2 (dense `MUL_MAT` HBM3e utilization) and Priority #3 (`dspark` `IQ2_XS`/`IQ2_S` expert quantization with imatrix).
+
+
 
 
 

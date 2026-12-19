@@ -4,11 +4,11 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
+  - `4f2007192` - `ggml : cache gallocr allocation plans across graph topologies` (Commit 37)
+  - `892dbffab` - `docs : update PASSDOWN-decode.md with Commits 34-35 and #1/#2/#3 handoff` (Commit 36)
   - `8c60f563b` - `speculative : default --spec-draft-n-max to block_size for anchor-first DSpark drafts` (Commit 35)
   - `6fbca18be` - `cuda : tune DKQ=512 DV=512 MMA FlashAttention and enable V_is_K_view` (Commit 34)
   - `077b11be8` - `docs : update PASSDOWN-decode.md with Commit 32, Fix #2 plan, and optimization backlog` (Commit 33)
-  - `be59d3734` - `dsv41 : zero-copy comp_k view and vectorized strided dim=2 CUDA concat` (Commit 32)
-  - `fb75b649b` - `docs : record single-turn dspark scaling and 100% VRAM hit-rate diagnostic` (Commit 31)
 - **Repo Rules (`AGENTS.md`):**
   - Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity). Use ASCII only and `Assisted-by:` trailer. Ask user confirmation before `git commit`.
   - **Do NOT focus on or optimize for repeated-request Turn 2 (T2) benchmarks**: in real life requests are never repeated. Always measure realistic single-turn / first-turn decode (`req_50k.json` T1 and `req_32k.json` T1).
@@ -99,23 +99,25 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
 - **Changes:** Added `common_speculative_default_n_max_from_gguf(path)` (reads `dflash.sample_from_anchor == true` + `dflash.block_size`) and applied it in `common/arg.cpp` when `!params.speculative.draft.n_max_set` before target/draft context creation (so backend sampling sizes `n_outputs_max` to `block_size + 1 = 6`).
 - **Measurements:** `req_32k.json` T1 without `--spec-draft-n-max` (`--spec-draft-p-min 0.55` only) logged `defaulting --spec-draft-n-max to 5 from draft model metadata (was 3)` and matched explicit `--spec-draft-n-max 5` (`pp=1912.9 t/s`, `tg=40.38 t/s`, `acc=355/466 = 76.2%`, `mean_acc=3.52`). Parity: **`64/64` exact**.
 
+### Commit 37 (`4f2007192`): Cache `ggml_gallocr` Allocation Plans Across Graph Topologies (Priority #1)
+- **Files:** `ggml/include/ggml-alloc.h`, `ggml/src/ggml-alloc.c`, `ggml/src/ggml-backend.cpp`
+- **Root cause found:** With `moe_cache` active (`gf_small` disabled) and variable verify batch size `k=1..6`, `sched_graph_realloc` fired `17` times on `req_32k.json` T1. Whenever the graph topology briefly switched away from `n_nodes=6596` (compressed-KV block write or `k=1`) and returned on a smaller `k` (`k=2` or `k=3`), `ggml_gallocr_reserve_n` overwrote `galloc->node_allocs` with the smaller `k`'s sizes (`max=40960` instead of `122880`), forcing repeated re-reservations as `k` climbed back up (`k=2 -> 4 -> 5 -> 6`) and shifting every compute-buffer `data` pointer across all 40 layers (up to `3.0x` offset jumps). Note: `GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB=256 GGML_CUDA_GRAPH_STABLE_VARIANTS=8` had zero effect (`3,116` vs `3,115` captures) before stabilizing `ggml_gallocr` and almost zero effect (`1,741` vs `1,747`) after, because each `(split, k)` already gets its own `graph_key`.
+- **Changes:** Added an 8-slot LRU plan cache (`GGML_GALLOCR_MAX_PLANS = 8`) inside `ggml_gallocr` for non-shared allocators keyed by `(n_nodes, n_leafs, generation, node_buffer_ids, leaf_buffer_ids)` + `ggml_gallocr_alloc_graph_n(...)` (O(1) pointer swap), tried in `ggml_backend_sched_alloc_splits` before falling back to `ggml_gallocr_reserve_n`.
+- **Measurements (RTX 5090, single-turn T1, GPU `dspark_exp_q2k`, `17,164 MiB` cache, `--spec-draft-p-min 0.55`, `cs=0.45`):**
+  - `req_32k.json` T1 (28.5k ctx, 512 tok, `acc=355/466 = 76.2%`, `mean_acc=3.52`):
+    - `sched_graph_realloc` (`n_same`): `17 -> 3` (`-82%`; remaining 2 decode reallocs are `dsv4_hca_kq_mask` crossing 256-token `n_kv` boundaries).
+    - `PROF_DEC cuda_graph` (`calls=16000`): `launch` `10,044 -> 12,802` (`+27.5%`), `capture` `3,115 -> 1,747` (`-43.9%`), `direct` `2,841 -> 1,451` (`-48.9%`).
+    - `gpu_launch`: `13.54 / 6.49 / 6.87` (avg `8.97 ms/step`) -> `8.80 / 3.70 / 2.99` (avg `5.16 ms/step`, `-3.81 ms/step`, steady-state `2.99 ms/step`).
+    - Decode speed: `37.72 - 40.10 t/s` (`13.55 - 12.74 s`) -> **`41.52 - 41.53 t/s`** (`12.30 - 12.31 s`, `pp=1929.0 t/s`).
+  - `req_50k.json` T1 (43.6k ctx, 107 tok, `acc=80/102 = 78.4%`, `mean_acc=4.08`): `31.61 t/s` (`3.35 s`, `pp=1696.0 t/s`).
+  - Parity (`check_compact_parity.py`): **`64/64` exact** (`max_lp_diff=0.102183`, `mean_lp_diff=0.003423`, `pp=3461.1 t/s`, `tg=21.62 t/s`).
+
 ### Negative Result (Reverted, Do Not Retry Same Approach)
 - **CPU `MUL_MAT_ID` dead-slot skip + parallel `dst` `memset` (`ggml/src/ggml-cpu/ggml-cpu.c`):** Skipping quantization of dead `-1` rows and parallelizing `memset` of `-1` slots across 16 threads regressed `req_32k.json` T1 (`41.15 -> 38.27 t/s`) and `tg=64` (`21.40 -> 20.49 t/s`) due to cross-core L2 cache invalidations/snoops and DDR5 write contention with active PCIe H2D DMA. Reverted.
 
-## Next Session Focus: Complete Priority #1, #2, and #3 (Atomic Commits + `DEVLOG.md` + `64/64` Parity)
+## Next Session Focus: Complete Priority #2 and #3 (Atomic Commits + `DEVLOG.md` + `64/64` Parity)
 
-Baseline on `req_32k.json` T1 (28.5k ctx, 512 tok, `17,164 MiB` cache, GPU `dspark_exp_q2k`, `--spec-draft-p-min 0.55`, `cs=0.45`): **`~41.2-41.7 t/s`** (`~12.35 s` eval, `total=64.0-81.4 ms/step`: `copy_wt=21.2-21.6 ms`, `cpu_run=36.4-39.1 ms`, `gpu_launch=3.7-12.3 ms`, `copy_inp=1.8 ms`).
-
-### Priority #1: Eliminate Redundant CUDA Graph Recaptures on Variable `k` (Est. `+2.5 to +3.0 t/s`, `~5.0-5.5 ms/step`)
-- **Measured problem (`PROF_DEC cuda_graph` + `CG_DIFF`):**
-  - On `req_32k.json` T1 with `--spec-draft-p-min 0.55`, `gpu_launch` averages `~7.1 ms/step` (`12.3 / 5.3 / 3.7 ms` across `n=50/100/150` = `~1.0 s` out of `12.35 s`!) with **`3,115` CUDA graph captures** (`calls=16000: capture=733+1230+497+655`).
-  - Two root causes identified:
-    1. `ggml_cuda_graph_stable_memory_ok()` (`ggml/src/ggml-cuda/ggml-cuda.cu:3951`) requires `free_b >= max(1024 MiB, total/25)` = **`1,304 MiB`** on RTX 5090, while our MoE cache leaves **`924 MiB`** free VRAM -> `memory_ok()` returns `false`, destroying all kept graph variants (`st.variants.clear()`) on every change!
-    2. Even with `GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB=256 GGML_CUDA_GRAPH_STABLE_VARIANTS=6`, `CG_DIFF` showed `ne:0, op_p:0, data:1` on `ffn_moe_slots`, `ffn_moe_gate`, `ffn_moe_down_merged`: `ggml_gallocr` shifts compute-buffer `data` pointers across variable `k` / KV transitions, producing more distinct pointer layouts than `variants` keeps.
-- **What to do:**
-  - Diagnose why `data` pointers differ for the same `k` (check `ggml_backend_sched_alloc_graph`, `llama_context::decode` graph reuse, `kv_swa->get_n_kv()`, and `dspark` vs target `cuda_ctx` interactions).
-  - Stabilize `data` addresses across `k=1..6` (or cache per-`k` graph allocations / lower `GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB` default when VRAM is intentionally filled, and verify `GGML_CUDA_GRAPH_STABLE_VARIANTS >= 6` VRAM cost).
-  - Target: bring `PROF_DEC cuda_graph` captures down from `3,115` to `<= ~500` and `gpu_launch` from `7.1 ms/step` to `~1.5-2.0 ms/step`.
+Current baseline (HEAD `4f2007192`, after Priority #1) on `req_32k.json` T1 (28.5k ctx, 512 tok, `17,164 MiB` cache, GPU `dspark_exp_q2k`, `--spec-draft-p-min 0.55`, `cs=0.45`): **`41.52 - 41.53 t/s`** (`12.30 s` eval, `pp=1929.0 t/s`, `acc=355/466 = 76.2%`, `mean_acc=3.52`, `total=62.1-78.4 ms/step`: `copy_wt=21.8-30.1 ms`, `cpu_run=35.3-39.9 ms`, `gpu_launch=2.99-8.80 ms`, `copy_inp=1.57-1.64 ms`). On `req_50k.json` T1 (43.6k ctx, 107 tok): `31.61 t/s` (`3.35 s`).
 
 ### Priority #2: Dense `MUL_MAT` HBM3e Utilization (`k=1..6`) (Est. `+1.5 to +2.2 t/s`, `~3.0-4.0 ms/step`)
 - **Measured problem (`GGML_CUDA_PROF_OPS=2`):**
