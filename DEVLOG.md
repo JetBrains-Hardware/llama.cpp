@@ -111,5 +111,26 @@ However, `nvidia-smi dmon -s put` during 41.5k prefill (`ub=8192`) showed GPU po
 | `ub=8192` + `PREFETCH_EXPERTS=1`, `DEPTH=2` | ~7.9 GiB | 1,472.7 tok/s | 28.22 s | 350-430 W / ~51.3 GB/s (90% ceiling) | 40.6 tok/s |
 | **`ub=8192` + `PREFETCH_EXPERTS=1`, `DEPTH=4`** | ~9.5 GiB | **1,574.4 tok/s** | **26.40 s** | **+25% vs sync, 2.04x vs ub=2048** | **40.3 tok/s** |
 
+---
+
+## Commit 5: Add opt-in prefill profiler (`LLAMA_DSV41_PROF_PREFILL=1`) and eliminate checkpoint prompt fragmentation (`src/llama-context.cpp`)
+
+### Problem
+Even with `PREFETCH_EXPERTS=1, DEPTH=4`, 41.5k prefill was 26.40 s (1,574 tok/s) vs the ~18.8 s 50 GB/s PCIe floor, with CPU < 50%.
+
+### Diagnosis (via `LLAMA_DSV41_PROF_PREFILL=1`)
+`llama-server`'s default context checkpoints (`n_ctx_checkpoints > 0`) were splitting the 41,565-token prompt into **10 uneven chunks** (`8192, 2171, 3628, 6192, 1979, 6963, 428, 3820, 6298, 1890`) to save intermediate KV checkpoints -- forcing 10 full 146 GiB PCIe expert passes instead of 6 (even a 428-token chunk paid 2.21 s of PCIe streaming!).
+
+### Changes
+- Added opt-in `LLAMA_DSV41_PROF_PREFILL=1` in `llama_context::graph_evaluate` to log per-ubatch `set_inputs` (Engram gather), `compute`, and `total` times for `n_tokens > 32`.
+
+### Measurements (`req_50k.json`, 41,565 tokens, `ub=8192`, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1`, `DEPTH=4`)
+
+| Config | Ubatches | 41.5k Prefill | Time | Per-8192 Ubatch Breakdown |
+|---|---:|---:|---:|---|
+| Default checkpoints | 10 uneven | 1,574.4 tok/s | 26.40 s | |
+| **`--ctx-checkpoints 0`** | **5 x 8192 + 1 x 605** | **2,303.9 tok/s** | **18.04 s** | `set_inputs=506-544 ms`, `compute=2,502-2,729 ms` (**2,717 tok/s steady-state**, saturating PCIe 5.0 x16) |
+
+
 
 

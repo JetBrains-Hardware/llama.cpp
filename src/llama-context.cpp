@@ -2835,14 +2835,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         moe_cache_seed_graph = moe_cache_seed;
     }
 
+    static const bool prof_pf = getenv("LLAMA_DSV41_PROF_PREFILL") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_PREFILL")) != 0;
+    const bool do_prof = prof_pf && ubatch.n_tokens > 32;
+    const int64_t t_p0 = do_prof ? ggml_time_us() : 0;
+    int64_t t_p_alloc = 0, t_p_inp = 0;
+
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        if (do_prof) {
+            t_p_alloc = ggml_time_us();
+        }
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (do_prof) {
+            t_p_inp = ggml_time_us();
+        }
     }
 
     if (moe_cache) {
@@ -2850,6 +2859,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (do_prof) {
+        synchronize();
+        const int64_t t_p_end = ggml_time_us();
+        LLAMA_LOG_INFO("prof_prefill: n_tok=%u set_inputs=%.1f ms compute=%.1f ms total=%.1f ms (%.1f tok/s)\n",
+            ubatch.n_tokens, (t_p_inp - t_p_alloc)/1000.0, (t_p_end - t_p_inp)/1000.0, (t_p_end - t_p0)/1000.0,
+            ubatch.n_tokens / ((t_p_end - t_p0)/1e6));
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
