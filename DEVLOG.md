@@ -646,6 +646,35 @@ On `req_32k.json` T1 with variable speculative verify batch size (`k=1..6`, `--s
 
 - Recorded Commit 37 (`4f2007192`, `ggml_gallocr` 8-slot LRU allocation plan cache: `sched_graph_realloc` `17 -> 3`, CUDA graph captures `3,115 -> 1,747`, `gpu_launch` `8.97 -> 5.16 ms/step`, `req_32k.json` T1 `41.52 - 41.53 t/s`, `64/64` parity) and updated handoff for Priority #2 (dense `MUL_MAT` HBM3e utilization) and Priority #3 (`dspark` `IQ2_XS`/`IQ2_S` expert quantization with imatrix).
 
+---
+
+## Commit 39: Improve dense `MUL_MAT` HBM3e utilization on `sm_120` via split-K/float4 F32 `mmvf` and `mmq-few` crossover tuning (`ggml/src/ggml-cuda/mmvf.cu`, `ggml/src/ggml-cuda/mmq-few.cu`)
+
+### Problem
+Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170 SMs, 1,792 GB/s HBM3e) showed dense `MUL_MAT` taking `11.6-12.8 ms/step`:
+- `hc_mixes` (`(20480, 24)` F32, 80 calls/step, `157 MB/step`) took `1.22 ms/step` (`130 GB/s`, 7.2% HBM3e): `mmvf` rejected `ne11 > 3` and `mmf` rejected `ne01 = 24 % 32 != 0`, falling back to cuBLAS SGEMM at `k=4..6` and launching only 24 blocks across 170 SMs at `k=1..3`.
+- `ffn_moe_logits` (`(5120, 384)` F32, 40 calls/step, `315 MB/step`) took `0.79 ms/step` (`399 GB/s`, 22% HBM3e): `mmvf` rejected `ne11 > 3`, sending `k=4..6` to `mmf` with only 6-12 blocks across 170 SMs.
+- For quantized dense weights (`Q8_0` in 27/40 layers, `Q6_K`/`Q5_K` in 13/40 layers), `ggml_cuda_mmq_few_min_ncols` defaulted to `Q5_K=3`, `Q6_K=4`, `Q8_0=5`, keeping `k=2..4` on `mmvq` instead of tensor-core `mmq-few`.
+
+### Changes
+- `ggml/src/ggml-cuda/mmvf.cu`:
+  - Enabled `ggml_cuda_should_use_mmvf` for `GGML_TYPE_F32` on Blackwell (`blackwell_mma_available(cc)`) up to `ne11 <= MMVF_MAX_BATCH_SIZE` (`<= 8`) whenever `ne01 * ne11 <= 4096` or `mmf` does not support the shape.
+  - Added a deterministic `float4`-vectorized F32 `mmvf` kernel (`mul_mat_vec_f_f32_split_k` + `mul_mat_vec_f_f32_split_k_reduce`) for contiguous 2D F32 weights (`ne01 <= 1024`, `ne00 >= 2048`, 16-byte aligned, `ncols_dst <= 8`), using split-K (`k_splits` up to 16) when `ne01 < nsm` (`hc_mixes`: `24 * 15 = 360` blocks across 170 SMs) and single-kernel `float4` (`k_splits = 1`, zero pool alloc) when `ne01 >= nsm` (`ffn_moe_logits`: 384 blocks).
+- `ggml/src/ggml-cuda/mmq-few.cu`:
+  - Added `GGML_CUDA_CC_BLACKWELL` (`sm_120`) `ggml_cuda_mmq_few_min_ncols` entries lowering `Q5_K` `3 -> 2`, `Q4_K` `4 -> 3`, `Q6_K` `4 -> 3`, and `Q8_0` `5 -> 3`.
+
+### Measurements (RTX 5090, single-turn T1, `--spec-draft-p-min 0.55`, `cs=0.45`)
+- **Priority #2 alone (`dspark_exp_q2k.gguf`, `17,164 MiB` cache):**
+  - `req_32k.json` T1 (28.5k ctx, 512 tok, `acc=359/468 = 76.7%`, `mean_acc=3.53`): **`43.00 t/s`** (`11.88 s` eval, `pp=1922.6 t/s`) vs `41.52 - 41.53 t/s` (`12.30 s`, `mean_acc=3.52`) in Commit 37 (`+1.47 t/s` / `+3.5%`). Steady-state `copy_wt` dropped to `19.87 - 21.77 ms/step` (down from `21.8 - 30.1 ms/step`).
+  - `req_50k.json` T1 (43.6k ctx, 99 tok, `acc=73/88 = 83.0%`, `mean_acc=3.92`): `30.05 t/s` (`3.26 s`, `pp=1974.4 t/s`).
+  - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.077615`, `mean_lp_diff=0.003065` (`pp=3155.5 t/s`, `tg=20.96 t/s`).
+- **Priority #3 (`dspark` routed experts quantized from `mxfp4` with imatrix, dense/attn/Markov/hc_fn kept at `Q8_0`/`BF16`/`F32`, freed VRAM returned to target MoE cache):**
+  - Generated 9-entry legacy imatrix (`engine-experiments/tmp/dspark_imatrix.dat`) for `blk.{0,1,2}.ffn_{gate,up,down}_exps.weight` and quantized `models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (`7,602 MiB`):
+    - `dspark_exp_iq2s.gguf` (`4,869 MiB`, `17,214 MiB` cache): `req_32k.json` T1 `42.75 t/s` (`11.95 s`, `acc=366/441 = 83.0%`, `mean_acc=3.69`).
+    - `dspark_exp_iq2xs.gguf` (`4,464 MiB`, `-439 MiB` vs Q2_K, `18,014 MiB` cache): `req_32k.json` T1 **`44.32 t/s`** (`11.53 s`, `pp=1950.1 t/s`, `acc=365/459 = 79.5%`, `mean_acc=3.64`, `hit=69.8%`, `misses=29,018`); `req_50k.json` T1 `29.51 t/s` (`3.32 s`, `pp=2095.3 t/s`, `acc=72/96 = 75.0%`, `mean_acc=3.77`).
+    - **`dspark_exp_iq2xxs.gguf` (`4,059 MiB`, `-844 MiB` vs Q2_K, `18,418 MiB` cache -- winner):** `req_32k.json` T1 **`44.92 - 45.09 t/s`** (`11.33 - 11.38 s`, `pp=1914 - 1953 t/s`, `acc=362/443 = 81.7%`, `mean_acc=3.70`, `hit=70.6%`, `misses=27,942`, `up_tot=155,123 MiB`, `510 MiB` free VRAM); `req_50k.json` T1 `29.65 t/s` (`3.30 s`, `pp=1727.4 t/s`, `acc=72/97 = 74.2%`, `mean_acc=3.77`, `hit=56.7%`).
+    - `dspark_exp_iq1m.gguf` (`3,552 MiB`, `-1,350 MiB` vs Q2_K, `18,566 MiB` cache): `req_32k.json` T1 `42.44 t/s` (`12.04 s`, `pp=1992.2 t/s`, `acc=358/464 = 77.2%`, `mean_acc=3.52`, `hit=70.7%`, `n=150 total=60.59 ms/step`); slight acceptance dip (`3.52` vs `3.70`) offset the cache gain.
+
 
 
 

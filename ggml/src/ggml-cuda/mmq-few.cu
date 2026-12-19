@@ -1661,6 +1661,19 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
             default:               break;
         }
     }
+    if (cc == GGML_CUDA_CC_BLACKWELL) { // RTX 5090 sm_120
+        switch (type) {
+            case GGML_TYPE_Q3_K:   return 3;
+            case GGML_TYPE_Q5_K:   return 2;
+            case GGML_TYPE_Q4_K:   return 3;
+            case GGML_TYPE_IQ4_NL: return 4;
+            case GGML_TYPE_Q6_K:   return 3;
+            case GGML_TYPE_Q8_0:   return 3;
+            case GGML_TYPE_IQ3_S:  return 5;
+            case GGML_TYPE_IQ4_XS: return 6;
+            default:               return 0;
+        }
+    }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
