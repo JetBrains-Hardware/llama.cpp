@@ -475,6 +475,26 @@ In `llama_moe_cache::copy()`, each missing expert issues 3 separate `cudaMemcpyA
 - `cpu_share=0.45`: T2 `35.09 t/s` (unchanged because `cpu_run` 38.2 ms is now the longer pole).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745`.
 
+---
+
+## Commit 26: Two-pass host-routed MoE with full `gate+up+down` async DMA overlap (`src/llama-moe-cache.cpp`)
+
+### Problem
+In host-routed MoE (`LLAMA_MOE_CACHE_DEVICE=0`), `llama_moe_cache::copy()` enqueued `gate` and `up` H2D copies (2/3 of all missing expert bytes) on the main compute stream, serializing the ~70% VRAM-resident hit experts and `wddm_flush` behind `gate+up` PCIe transfers. In addition, CPU-offloaded misses were still mapped to zero-weight GPU slots and computed on GPU.
+
+### Changes
+- `src/llama-moe-cache.cpp`:
+  - Added per-layer pinned `[2, n_expert]` `slot_map_2p` / `slot_map_2p_cpu` (column 0 = VRAM hit slots, column 1 = newly-filled miss slots, `-1` elsewhere, skipping CPU-offloaded experts on GPU completely).
+  - Enabled two-pass `slots` + `slots_miss` graph building for host-routed small decode batches (`n_tokens <= 16`, opt-out via `LLAMA_MOE_CACHE_TWO_PASS=0`).
+  - Upgraded `down_dma` to carry per-part target banks (`max_parts = 128`) and added `boundary_two_pass()` to place `ggml_backend_sched_set_copy_wait` right before Pass 2's first `MUL_MAT_ID`. All `gate+up+down` fills now stream asynchronously on `dma.queue` in one `cudaMemcpyBatchAsync` while Pass 1 (VRAM hits) and the CPU split run concurrently.
+
+### Measurements (`req_50k.json`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache, `cpu_share=0.45`)
+- T1-50k: `30.00 -> 31.51 t/s` (`+1.51 t/s`, `+5.0%`).
+- T2-512: `35.09 -> 36.38 t/s` (`14,564 -> 14,046 ms`, `-518 ms`, `+1.29 t/s`, `27.43 ms/tok`, identical acceptance `347/490`, `3.12` mean len, `70.1%` hit rate).
+- 1-token greedy decode (`tg=64` @ 41.6k ctx): `20.26 -> 20.88 t/s` (`+3.1%`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745`.
+
+
 
 
 

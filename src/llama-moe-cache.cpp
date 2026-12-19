@@ -1411,13 +1411,14 @@ struct llama_moe_cache::impl {
         bool tried   = false;
         ggml_backend_ptr queue;
         ggml_backend_event_ptr start, ready;
-        struct region { const void * src; size_t offset, size; };
-        static constexpr int max_parts = 64;
+        struct region { const void * src; size_t offset, size; ggml_tensor * bank = nullptr; };
+        static constexpr int max_parts = 128;
         region parts[max_parts];
         size_t splits = 0;
         size_t immediate = 0;
         int count = 0;
         int join  = 0;
+        bool wait_start = true;
         ggml_tensor * bank = nullptr;
 
         ~down_dma() {
@@ -1470,6 +1471,20 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
+        static int boundary_two_pass(ggml_cgraph * graph, ggml_tensor * first_bank) {
+            int seen = 0;
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                const ggml_tensor * t = ggml_graph_node(graph, i);
+                if (t->op == GGML_OP_MUL_MAT_ID && t->src[0] != nullptr) {
+                    const ggml_tensor * base = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
+                    if (base == first_bank && ++seen == 2) {
+                        return i;
+                    }
+                }
+            }
+            return 0;
+        }
+
         void ensure_queue(ggml_backend_t backend) {
             if (!tried) {
                 tried = true;
@@ -1487,36 +1502,46 @@ struct llama_moe_cache::impl {
 
         void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched, h2d_batch_fn_t batch_fn = nullptr) {
             ensure_queue(backend);
-            // The gate, scales and slot map are now enqueued. Give them PCIe priority.
-            if (queue) {
+            // The gate, scales and slot map are now enqueued. Give them PCIe priority when wait_start is set.
+            if (queue && wait_start) {
                 ggml_backend_event_record(start.get(), backend);
                 ggml_backend_event_wait(queue.get(), start.get());
             }
             ggml_backend_t target = queue ? queue.get() : backend;
             bool batched = false;
-            if (batch_fn != nullptr && count >= 2 && bank != nullptr && bank->data != nullptr) {
+            if (batch_fn != nullptr && count >= 2) {
                 void * dsts[max_parts];
                 const void * srcs[max_parts];
                 size_t sizes[max_parts];
+                bool ok = true;
                 for (int i = 0; i < count; ++i) {
-                    dsts[i]  = (char *) bank->data + parts[i].offset;
+                    ggml_tensor * b = parts[i].bank ? parts[i].bank : bank;
+                    if (b == nullptr || b->data == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    dsts[i]  = (char *) b->data + parts[i].offset;
                     srcs[i]  = parts[i].src;
                     sizes[i] = parts[i].size;
                 }
-                batched = batch_fn(target, dsts, srcs, sizes, (size_t) count);
+                if (ok) {
+                    batched = batch_fn(target, dsts, srcs, sizes, (size_t) count);
+                }
             }
             if (!batched) {
                 for (int i = 0; i < count; ++i) {
                     const auto & p = parts[i];
-                    ggml_backend_tensor_set_async(target, bank, p.src, p.offset, p.size);
+                    ggml_tensor * b = p.bank ? p.bank : bank;
+                    ggml_backend_tensor_set_async(target, b, p.src, p.offset, p.size);
                 }
             }
             count = 0;
+            wait_start = true;
             if (queue) {
                 ggml_backend_event_record(ready.get(), queue.get());
                 if (ggml_backend_sched_set_copy_wait(sched, graph, join, ready.get())) {
                     if (++splits == 1) {
-                        LLAMA_LOG_INFO("%s: first Gemma MoE down DMA split at node %d\n", __func__, join);
+                        LLAMA_LOG_INFO("%s: first MoE async DMA split at node %d\n", __func__, join);
                     }
                     return;
                 }
@@ -1683,6 +1708,8 @@ struct llama_moe_cache::impl {
         int32_t owner = -1;                 // the layer whose cache entry it reads: itself, or the first layer with the same experts
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
+        ggml_tensor * slot_map_2p = nullptr;     // I32 [2, n_expert] for two-pass host DMA (col 0 = hits, col 1 = misses)
+        ggml_tensor * slot_map_2p_cpu = nullptr; // two-pass variant with CPU part
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
@@ -1731,7 +1758,13 @@ struct llama_moe_cache::impl {
     std::vector<group> groups;
     std::vector<layer> layers;
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
-    std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
+    struct slot_map_info {
+        int32_t il;
+        bool    has_cpu;
+        bool    two_pass;
+    };
+    std::unordered_map<const ggml_tensor *, slot_map_info> layer_of; // slot map -> layer metadata
+    bool two_pass_host = false;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> resident;
 
     std::vector<int32_t> ids;
@@ -2147,7 +2180,7 @@ struct llama_moe_cache::impl {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + n_biases + (g.dev_ok ? 2 : 0);
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 5 : 2); // slot maps (1p + 2p) and CPU map
         }
         if (n_dev_small > 0 && !no_alloc) {
             LLAMA_LOG_INFO("%s: MoE cache lookups stay on the host for %zu layers whose cache holds less than %d tokens worth of experts "
@@ -2181,6 +2214,11 @@ struct llama_moe_cache::impl {
 
         if (devices.size() == 1) {
             dma.init(model, devices[0].backend);
+            static const bool opt_two_pass = [] {
+                const char * v = std::getenv("LLAMA_MOE_CACHE_TWO_PASS");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            two_pass_host = opt_two_pass && dma.enabled && dma.general;
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
             if (reg != nullptr) {
                 h2d_batch_fn = (down_dma::h2d_batch_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_h2d_batch_async");
@@ -2267,13 +2305,21 @@ struct llama_moe_cache::impl {
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
-                layer_of[l.slot_map] = { il, false };
+                layer_of[l.slot_map] = { il, false, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+                l.slot_map_2p = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 2, g.ref[0]->ne[2]);
+                ggml_format_name(l.slot_map_2p, "moe_cache.slot_map_2p-%d", il);
+                layer_of[l.slot_map_2p] = { il, false, true };
+                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_2p), alignment_host);
                 if (n_zero > 0) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
-                    layer_of[l.slot_map_cpu] = { il, true };
+                    layer_of[l.slot_map_cpu] = { il, true, false };
                     buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
+                    l.slot_map_2p_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 2, g.ref[0]->ne[2]);
+                    ggml_format_name(l.slot_map_2p_cpu, "moe_cache.slot_map_2p_cpu-%d", il);
+                    layer_of[l.slot_map_2p_cpu] = { il, true, true };
+                    buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_2p_cpu), alignment_host);
                     l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
@@ -3428,8 +3474,9 @@ struct llama_moe_cache::impl {
         if (it == layer_of.end()) {
             return false;
         }
-        const int32_t il      = it->second.first;
-        const bool    has_cpu = it->second.second;
+        const int32_t il       = it->second.il;
+        const bool    has_cpu  = it->second.has_cpu;
+        const bool    two_pass = it->second.two_pass;
         layer & l = layers[il];
         group & g = groups[l.ig];
 
@@ -3544,9 +3591,20 @@ struct llama_moe_cache::impl {
         h2d_sizes.clear();
         const bool use_h2d_batch = h2d_batch_fn != nullptr && !reader;
 
+        bool defer_all_2p = false;
+        if (two_pass && dma.general && !fills.empty() && !reader &&
+                fills.size() * l.experts.size() <= (size_t) down_dma::max_parts) {
+            const int j2p = down_dma::boundary_two_pass(graph, g.banks[0]);
+            if (j2p > 0) {
+                dma.join = j2p;
+                dma.wait_start = false;
+                defer_all_2p = true;
+            }
+        }
+
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            if (ip == 1 && src == l.slot_map && !fills.empty() &&
+            if (!two_pass && ip == 1 && src == l.slot_map && !fills.empty() &&
                     llama_inkling_dma::defer(0, *this, l, g, backend, graph, ggml_backend_tensor_set_async, bytes)) {
                 static const bool announced = [] {
                     LLAMA_LOG_INFO("Inkling MoE down DMA using the shared Gemma copy queue\n");
@@ -3558,20 +3616,20 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const bool use_reader    = reader && !pins.has(w);
-            const bool defer_gemma = dma.enabled && !dma.general && src == l.slot_map && ip == 1 && l.experts.size() == 2 && !fills.empty() &&
+            const bool defer_gemma = !two_pass && dma.enabled && !dma.general && src == l.slot_map && ip == 1 && l.experts.size() == 2 && !fills.empty() &&
                 ids.size() <= 24 && bank->type == GGML_TYPE_Q5_1 && bank->ne[0] == 704 && bank->ne[1] == 2816 &&
                 g.banks[0]->type == GGML_TYPE_Q4_K && (dma.join = down_dma::boundary(graph, g.banks[0], bank)) > 0;
-            const bool defer_general = dma.general && (src == l.slot_map || src == l.slot_map_cpu) && ip + 1 == l.experts.size() &&
+            const bool defer_general = !two_pass && dma.general && (src == l.slot_map || src == l.slot_map_cpu) && ip + 1 == l.experts.size() &&
                 l.experts.size() >= 2 && !fills.empty() && !use_reader && fills.size() <= (size_t) down_dma::max_parts &&
                 (dma.join = down_dma::boundary(graph, g.banks[0], bank)) > 0;
-            const bool defer = defer_gemma || defer_general;
+            const bool defer = defer_all_2p || defer_gemma || defer_general;
             // Filter only direct writes to this bank. Scale writes and reader jobs stay on their normal path.
             const auto & send = ggml_backend_tensor_set_async;
             const auto ggml_backend_tensor_set_async = [&](ggml_backend_t b, ggml_tensor * t, const void * data,
                                                             size_t offset, size_t size) {
                 if (defer && t == bank && dma.count < down_dma::max_parts) {
                     dma.bank = bank;
-                    dma.parts[dma.count++] = { data, offset, size };
+                    dma.parts[dma.count++] = { data, offset, size, bank };
                 } else if (use_h2d_batch && b == backend && t == bank && bank->data != nullptr) {
                     h2d_dsts.push_back((char *) bank->data + offset);
                     h2d_srcs.push_back(data);
@@ -3617,16 +3675,35 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
+        const void * sm_src = g.lru.slot_map[l.owner];
+        size_t sm_bytes = ggml_nbytes(l.slot_map);
+        if (two_pass) {
+            int32_t * sm2p = (int32_t *) l.slot_map_2p->data;
+            const int32_t * base_slots = g.lru.slot_map[l.owner];
+            const int64_t n_exp = l.slot_map->ne[1];
+            const int32_t n_sl = (int32_t) g.lru.n_slots;
+            for (int64_t e = 0; e < n_exp; ++e) {
+                const int32_t s = base_slots[e];
+                sm2p[2*e + 0] = s < n_sl ? s : -1;
+                sm2p[2*e + 1] = -1;
+            }
+            for (const auto & f : fills) {
+                sm2p[2*f.expert + 0] = -1;
+                sm2p[2*f.expert + 1] = f.slot;
+            }
+            sm_src   = sm2p;
+            sm_bytes = ggml_nbytes(l.slot_map_2p);
+        }
         if (use_h2d_batch && !h2d_dsts.empty() && dst->data != nullptr) {
             h2d_dsts.push_back(dst->data);
-            h2d_srcs.push_back(g.lru.slot_map[l.owner]);
-            h2d_sizes.push_back(ggml_nbytes(l.slot_map));
+            h2d_srcs.push_back(sm_src);
+            h2d_sizes.push_back(sm_bytes);
             h2d_batch_fn(backend, h2d_dsts.data(), h2d_srcs.data(), h2d_sizes.data(), h2d_dsts.size());
         } else {
             if (!h2d_dsts.empty()) {
                 h2d_batch_fn(backend, h2d_dsts.data(), h2d_srcs.data(), h2d_sizes.data(), h2d_dsts.size());
             }
-            ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[l.owner], 0, ggml_nbytes(l.slot_map));
+            ggml_backend_tensor_set_async(backend, dst, sm_src, 0, sm_bytes);
         }
 
         if (do_prof) {
@@ -4569,6 +4646,38 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    const bool use_2p = pimpl->two_pass_host && !layer.biases && g.loras->empty() &&
+        g.n_tokens <= 16 && pimpl->layers[il].slot_map_2p != nullptr;
+    if (use_2p) {
+        ggml_tensor * sm2p = cpu_map != nullptr ? pimpl->layers[il].slot_map_2p_cpu : pimpl->layers[il].slot_map_2p;
+        ggml_tensor * slots_2p = ggml_get_rows(ctx0, sm2p, ids); // [2, n_expert_used*n_tokens]
+        if (ggml_backend_supports_op(pimpl->backend(il), slots_2p)) {
+            ggml_backend_sched_set_tensor_backend(g.sched, slots_2p, pimpl->backend(il));
+            g.cb(slots_2p, "ffn_moe_slots", il);
+            pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+            ggml_build_forward_expand(g.gf, slots_2p);
+
+            const int64_t n_ids = ggml_nelements(ids);
+            ggml_tensor * slots_hit  = ggml_cont(ctx0, ggml_view_2d(ctx0, slots_2p, 1, n_ids, slots_2p->nb[1], 0));
+            ggml_tensor * slots_miss = ggml_cont(ctx0, ggml_view_2d(ctx0, slots_2p, 1, n_ids, slots_2p->nb[1], sizeof(int32_t)));
+            ggml_backend_sched_set_tensor_backend(g.sched, slots_hit,  pimpl->backend(il));
+            ggml_backend_sched_set_tensor_backend(g.sched, slots_miss, pimpl->backend(il));
+
+            ggml_tensor * cpu_ids = nullptr;
+            if (cpu_map != nullptr) {
+                cpu_ids = ggml_get_rows(ctx0, cpu_map, ids);
+                cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
+            }
+
+            llama_moe_cache_lookup res;
+            res.il         = il;
+            res.slots      = ggml_reshape_2d(ctx0, slots_hit,  selected_experts->ne[0], selected_experts->ne[1]);
+            res.cpu_ids    = cpu_ids;
+            res.slots_miss = ggml_reshape_2d(ctx0, slots_miss, selected_experts->ne[0], selected_experts->ne[1]);
+            return res;
+        }
+    }
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
