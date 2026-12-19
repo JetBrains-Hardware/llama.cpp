@@ -4,11 +4,11 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
+  - `HEAD` (Commit 44) - `docs : add PREFETCH-DMA-AUDIT-decode.md (Head-vs-Tail, WDDM overlap, DDR5 utilization)`
+  - `9441774ff` - `docs : update PASSDOWN-decode.md with Commit 41-42 results and L-2/PCIe handoff` (Commit 43)
   - `0677d21de` - `moe-cache : add opt-in CPU cross-layer predictor with reserved prefetch slots` (Commit 42)
   - `2d9644a8e` - `docs : add ROOFLINE-decode.md with T1 VRAM, timing, roofline, and Belady cache analysis` (Commit 41)
-  - `9e0c3a046` - `docs : update PASSDOWN-decode.md with Commit 39, #3 drafter quant, and roofline handoff` (Commit 40)
   - `7c6cf678c` - `cuda : add split-K float4 F32 mmvf and tune sm_120 mmq-few crossover` (Commit 39)
-  - `4f2007192` - `ggml : cache gallocr allocation plans across graph topologies` (Commit 37)
 - **Repo Rules (`AGENTS.md`):**
   - Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity). Use ASCII only and `Assisted-by:` trailer. Ask user confirmation before `git commit`.
   - **Do NOT focus on or optimize for repeated-request Turn 2 (T2) benchmarks**: in real life requests are never repeated. Always measure realistic single-turn / first-turn decode (`req_50k.json` T1 and `req_32k.json` T1).
@@ -146,11 +146,26 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - Negative result: `MODE=2` (CPU L3 `_mm_prefetch` only) regressed `44.92 -> 43.17 t/s` (`cpu_run` `+2.0 ms/step`) due to L3/DDR5 contention with the 16 AVX-512 worker threads.
   - Parity (`check_compact_parity.py`, `LLAMA_MOE_CPU_PF=1`): **`64/64` exact**.
 
-### Next Session Focus: Earlier Prediction (`L-2` / `L-3`), Pass-1 Overlap Verification, and PCIe Saturation Audit
-1. **Multi-layer-ahead prediction (`L-1` vs `L-2` vs `L-3`) accuracy table:** Measure precision, recall, and predicted/hit misses per layer across rank/vote thresholds when predicting layer `L` from `L-1`, `L-2`, and `L-3` on `req_32k.json` T1 (and `req_50k.json` T1).
-2. **Predictor execution path & timing:** Map the exact CPU/GPU execution path for `L-1` and `L-2` prediction, including whether `L-2` prediction can run right after GPU Pass 1 (already-resident experts) finishes computing (during spare time) instead of delaying prefetch submission by `474 us` behind Pass 2 DMA.
-3. **Verify Pass-1 vs PCIe H2D overlap:** Measure/verify whether GPU Pass 1 (`ffn_moe_gate/up/down` for already-resident VRAM hits) currently overlaps cleanly with waiting for PCIe H2D uploads of missing experts (`two-pass full DMA` + `next_pf` on RTX 5090's single copy engine `asyncEngineCount=1`), and quantify any serialization gaps.
-4. **General PCIe H2D saturation audit per turn / per layer:** Measure exact PCIe H2D busy time vs total decode step time (`copy_wt` + `cpu_run`) across `req_32k` T1 and `req_50k` T1 (cold steps 1-50 vs steady steps 51-150) to answer directly: **do we even have spare PCIe H2D capacity left, or are PCIe (`41.0 GB/s`) / DDR5 (`67-70 GB/s`) already saturated?**
+### Completed This Session: Multi-Horizon Head-vs-Tail, Pass-1 Overlap & DDR5 Utilization Audit (`PREFETCH-DMA-AUDIT-decode.md`, Commit 44)
+- **Head vs Tail multi-horizon prediction (`L-1`, `L-2`, `L-3`, exact INT8 VNNI, zero cache perturbation):**
+  - Real layer `L` router score margin `#1-#2` is **`0.389 - 0.425`**, while `#6-#7` (top-6 cutoff) is only **`0.049 - 0.051`** (`7.7x - 8.7x` tighter).
+  - On `req_32k` T1 misses (`pr<=5`), Head `#1` recall is **`93.5%` (`L-1`) / `88.8%` (`L-2`) / `84.0%` (`L-3`)** and Head `#2` is **`84.2%` / `76.0%` / `68.5%`**, vs Tail `#6` at `33.8%` / `28.2%` / `24.9%`. Tail `#5-#6` miss 2.0x more often (`26.9-32.8%` vs `16.5%`) and make up `44.5%` of all misses.
+  - At `L-1 pr==0`, **`73.0%`** of predicted misses land in Head `#1-#2`, **`86.6%`** in Top-6, and **`89.5%`** in Top-10 (`8.6%` Far `#17+`); at `L-1 pr<=5`, `48.6%` hit Top-6 + `15.5%` land in boundary `#7-#10` (`64.1%` Top-10).
+- **Execution path & Pass-1 vs PCIe H2D overlap (direct GPU CUDA timing events, graphs ON):**
+  - `cpu_pf` already runs asynchronously on a background thread immediately after `dma.submit()` (`avg_pred=396 us/L`, `bg_wait=0.00 ms/39L`, 100% hidden behind `fills` DMA). Moving `L-2` prediction after Pass 1 would start it later and still serialize behind `fills` on RTX 5090's single H2D copy engine (`asyncEngineCount=1`).
+  - **Pass 1 vs `fills` DMA overlap is `0.0%` across all `21,151` measured DMA layers** (`p1_s = dma_e + 0.002 ms` across baseline, `CPU_PF=1`, `wait_start=true`, `H2D_BATCH=0`, WDDM flush after Pass 1, and `req_50k`). `dma.submit()` is async on host (`copy_wt=22.45 ms < dma=42.79 ms`); Windows 11 WDDM 3.2 serializes `dma.queue` H2D ahead of `main_stream` Pass 1 (`~6.0 ms/step` overhang past `cpu_run`).
+- **PCIe H2D duty cycle & Per-Verification-Step DDR5 Utilization (`68.5 GB/s` 2-channel ceiling):**
+  - Contended PCIe H2D BW is `25.7 - 26.4 GB/s`; PCIe duty cycle is `47.1%` steady `32k` (`53.0%` with `CPU_PF=1`), `58.8%` cold `32k`, `71.7%` cold `50k`.
+  - **Active-Window DDR5 BW:** `49.2 GB/s (71.8%)` steady `32k`, `43.8 GB/s (63.9%)` full `32k`, `38.9 GB/s (56.8%)` cold `50k`.
+  - **Full-Step Avg DDR5 BW:** ONLY **`26.6 GB/s (38.9%)`** steady `32k`, **`24.5 GB/s (35.8%)`** full `32k`, **`26.2 GB/s (38.3%)`** cold `50k` -- because **`32.1 - 41.4 ms/step` (Attention + Router + HC + Launch + Drafter) sits at `0 GB/s` DDR5** (`~1.05 - 1.30 GB/step` = ~105-130 experts/step of FREE uncontended `41 GB/s` PCIe/DDR5 slack!).
+
+### Next Session Focus: Prototype Slack-Aware Prefetch Budgeting
+1. **Prototype slack-aware per-layer prefetch budgeting in `src/llama-moe-cache.cpp`** (`LLAMA_MOE_CPU_PF=1` path):
+   - Root cause of Commit 42's `+5.1 ms/step` `copy_wt` regression (`22.45 -> 27.58 ms`): `next_pf` is appended unconditionally behind `fills` on `dma.queue`, so on heavy-miss layers (`fills >= 3-4` experts = `1.2-1.8 ms`), `next_pf` spills past the `~0.50 ms` Attention+Router idle DDR5 window and stalls layer `il+1`.
+   - **Prototype:** Dynamically budget `n_pf` (e.g. `0, 1, 2` experts) per layer from layer `il`'s `fills` count (and/or `cpu` count), issuing Head-only (`r==0` / `r<=1`) prefetches ONLY when `fills + next_pf` fits inside the `cpu_run + next_layer_Attn` slack window (~`1.45 ms/layer` -> e.g. `fills <= budget_thr`), so `next_pf` harvests the idle `0 GB/s` Attention DDR5 window at `41 GB/s` with **zero `copy_wt` spill**!
+   - Also test **hybrid `L-1` / `L-2` (`r==0`, `80%` prec)** on zero-`fills` layers where `dma.queue` is completely idle.
+   - Benchmark strictly on realistic single-turn T1 (`req_32k.json` T1 and `req_50k.json` T1, `18,450 MiB` cache, `dspark_exp_iq2xxs.gguf`, `p_min=0.55`, `cs=0.45`) with `LLAMA_DSV41_PROF_DECODE=1` and verify `64/64` parity.
+2. **Next in queue after slack-aware prefetch:** Cold-start `share_q = 0.45` (remove `g.lru.n_filled == g.lru.main_cap()` gate at `src/llama-moe-cache.cpp:4083` to fix `56.8%` cold-start DDR5 utilization on `req_50k` T1) + prefill-seeded CRF.
 
 ### Remaining Backlog (Prioritized)
 - **Prefill-seeded expert cache / CRF + cold-start `share_q` (from Strata `149-prefetch` / `STRATA_RAM_ADAPT2` `prefill.cpp:5831` + `generate.cpp:15390` `sp.on_routes`):** Tally expert routing frequencies during the current request's prefill (especially prompt tail) to seed `crf[]` / pre-warm top slots on `vram_reclaim()`, and allow `cs=0.45` CPU sharing during cold-start fill instead of `share_q = 0` for the first ~15-18 steps (currently forces >50% of `req_50k` T1 to run PCIe-only at `41 GB/s`).

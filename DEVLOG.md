@@ -718,6 +718,18 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
 
 - Recorded Commit 41 (`2d9644a8e`, `ROOFLINE-decode.md`) and Commit 42 (`0677d21de`, `LLAMA_MOE_CPU_PF=1` CPU cross-layer predictor + reserved prefetch slots), added Strata prefill-seeded cache (`STRATA_RAM_ADAPT2` / `sp.on_routes`) + cold-start `share_q` to backlog, and documented next-session focus on `L-1`/`L-2`/`L-3` predictor accuracy, execution path, Pass-1 vs PCIe DMA overlap verification, and per-turn PCIe H2D saturation audit.
 
+---
+
+## Commit 44: Add `PREFETCH-DMA-AUDIT-decode.md` and update `PASSDOWN-decode.md` (`PREFETCH-DMA-AUDIT-decode.md`, `PASSDOWN-decode.md`)
+
+- **Problem:** Needed ground-truth single-turn T1 measurements of (1) `L-1`/`L-2`/`L-3` predictor accuracy split by actual Head (`#1-#2`) vs Tail (`#5-#6`) and boundary near-misses (`#7-#10`), (2) exact predictor execution path and whether GPU Pass 1 actually overlaps with PCIe H2D DMA on Windows 11 WDDM, and (3) per-verification-step PCIe H2D duty cycle and DDR5 utilization (`68.5 GB/s` 2-channel ceiling).
+- **Changes:** Added `PREFETCH-DMA-AUDIT-decode.md` (with full legends, background, ASCII split timeline, and 5 verified tables) and updated `PASSDOWN-decode.md` with the findings and next-session focus on slack-aware prefetch budgeting. No runtime code modified (all temporary diagnostic instrumentation reverted cleanly).
+- **Key Verified Measurements (`req_32k.json` T1 & `req_50k.json` T1, `dspark_exp_iq2xxs.gguf`, `18,450 MiB` cache, `cs=0.45`, CUDA graphs ON):**
+  - **Head vs Tail prediction:** Actual router score gap `#1-#2` = `0.389 - 0.425` vs `#6-#7` = `0.049 - 0.051` (`7.7x - 8.7x` narrower). On `req_32k` T1 misses (`pr<=5`), Head `#1` recall is `93.5%` (`L-1`) / `88.8%` (`L-2`) / `84.0%` (`L-3`) and Head `#2` is `84.2%` / `76.0%` / `68.5%`, vs Tail `#6` at `33.8%` / `28.2%` / `24.9%`. Tail `#5-#6` miss 2.0x more often (`26.9-32.8%` vs `16.5%`) and represent `44.5%` of all misses. At `L-1 pr==0`, `73.0%` of predicted misses land in Head `#1-#2`, `86.6%` in Top-6, and `89.5%` in Top-10 (`8.6%` Far `#17+`).
+  - **Pass-1 vs PCIe H2D overlap:** `0.0%` overlap across all `21,151` measured DMA layers (`p1_s = dma_e + 0.002 ms` on `req_32k` base, `CPU_PF=1`, `wait_start=true`, `H2D_BATCH=0`, WDDM flush after Pass 1, and `req_50k` base). `dma.submit()` is async on host (`copy_wt=22.45 ms < dma=42.79 ms`), proving Windows 11 WDDM 3.2 serializes `dma.queue` H2D ahead of `main_stream` Pass 1 (`~6.0 ms/step` overhang past `cpu_run`).
+  - **PCIe H2D & DDR5 utilization per verification step:** Achieved PCIe H2D BW is `25.7 - 26.4 GB/s` (contended with CPU on 2-ch DDR5); PCIe duty cycle is `47.1%` steady `32k`, `58.8%` cold `32k`, `71.7%` cold `50k` (`53.0%` / `66.2%` with `CPU_PF=1`). Active-window DDR5 utilization is `49.2 GB/s (71.8%)` steady `32k` / `38.9 GB/s (56.8%)` cold `50k`, while **full-step average DDR5 utilization is only `24.5 - 26.6 GB/s` (`35.8% - 38.9%` of `68.5 GB/s`)** due to `32.1 - 41.4 ms/step` of `0 GB/s` idle DDR5 during Attention/Router/HC/Launch/Drafter (`~1.05 - 1.30 GB/step` free uncontended `41 GB/s` PCIe/DDR5 slack).
+- **Parity:** Docs-only commit; no code changes.
+
 
 
 
