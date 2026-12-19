@@ -409,6 +409,25 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == src1->type);
     GGML_ASSERT(dst->type  == src0->type);
 
+    const bool cont3 = dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1);
+    if (cont3) {
+        const size_t r0 = ggml_row_size(src0->type, src0->ne[0]);
+        const size_t r1 = ggml_row_size(src1->type, src1->ne[0]);
+        const size_t rd = ggml_row_size(dst->type,  dst->ne[0]);
+        const uintptr_t p0 = (uintptr_t) src0->data;
+        const uintptr_t p1 = (uintptr_t) src1->data;
+        const uintptr_t pd = (uintptr_t) dst->data;
+        const size_t align_mask = r0 | r1 | rd | src0->nb[3] | src1->nb[3] | dst->nb[3] | p0 | p1 | pd;
+        if ((align_mask & 15) == 0) {
+            concat_cont_cuda<uint4>(src0, src1, dst, dim, stream);
+            return;
+        }
+        if ((align_mask & 3) == 0) {
+            concat_cont_cuda<uint32_t>(src0, src1, dst, dim, stream);
+            return;
+        }
+    }
+
     if (ggml_is_quantized(src0->type)) {
         if (dim == 3) {
             GGML_ASSERT(ggml_is_contiguous(src0));

@@ -1100,22 +1100,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             }
 
             if (n_stream == 1 && nt > 1) {
-                if (ggml_is_quantized(raw_k->type)) {
-                    // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
-                    ggml_tensor * rep = nullptr;
-                    ggml_tensor * pw  = raw_k;
-                    for (int64_t n = nt; n > 0; n >>= 1) {
-                        if (n & 1) {
-                            rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
-                        }
-                        if (n > 1) {
-                            pw = ggml_concat(ctx0, pw, pw, 3);
-                        }
-                    }
-                    raw_k = rep;
-                } else {
-                    raw_k = ggml_repeat_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt);
-                }
+                // zero-copy broadcast view along dim 3 (nb[3] = 0): concat_cont_cuda reads raw_k directly without repeat
+                raw_k = ggml_view_4d(ctx0, raw_k, n_embd_head, 1, n_raw, nt, raw_k->nb[1], raw_k->nb[2], 0, 0);
             }
             ggml_tensor * k_all = ggml_concat(ctx0, raw_k, comp_k, 2);
 

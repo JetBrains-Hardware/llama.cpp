@@ -494,6 +494,25 @@ In host-routed MoE (`LLAMA_MOE_CACHE_DEVICE=0`), `llama_moe_cache::copy()` enque
 - 1-token greedy decode (`tg=64` @ 41.6k ctx): `20.26 -> 20.88 t/s` (`+3.1%`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745`.
 
+---
+
+## Commit 27: Zero-copy broadcast `raw_k` view and vectorized `uint4`/`uint32` `concat_cont_cuda` (`src/models/deepseek41.cpp`, `ggml/src/ggml-cuda/concat.cu`)
+
+### Problem
+In `src/models/deepseek41.cpp:1102-1120`, sparse gathered attention repeated `raw_k` (`[576, 1, n_raw, 1]`) `nt=5` times (via `ggml_repeat_4d` for F16 or doubling `ggml_concat` for quantized KV) and then concatenated it with `comp_k` using a 2-byte (`uint16_t`) or 1-byte (`uint8_t`) per-thread `concat_cont_cuda` kernel on all 40 layers, costing 14.2% of total GPU compute time inside the 100% serial Attention+Router critical path.
+
+### Changes
+- `src/models/deepseek41.cpp`: Replaced the `ggml_repeat_4d` / doubling-concat loop with a zero-copy 4D broadcast view (`ggml_view_4d(..., nb3=0, 0)`), which satisfies `ggml_is_contiguous_to_3()` and lets `concat_cont_cuda` read `raw_k` directly (`stride_x = 0`) for both F16 and quantized KV caches.
+- `ggml/src/ggml-cuda/concat.cu`: Added 16-byte (`uint4`) and 4-byte (`uint32_t`) vectorized dispatch paths in `ggml_cuda_op_concat` for contiguous-to-3 `dim != 3` concatenations when row sizes, dim-3 strides, and base pointers are aligned.
+
+### Measurements (`req_50k.json`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache, `cpu_share=0.45`)
+- T1-50k: `31.51 -> 33.04 t/s` (`+1.53 t/s`, `+4.9%`).
+- T2-512: `36.38 -> 39.05 t/s` (`14,046 -> 13,085 ms`, `-961 ms` / `-5.9 ms/step`, `+2.67 t/s`, `+7.3%`, `25.56 ms/tok`, identical acceptance `347/490`, `3.12` mean len, `70.1%` hit rate).
+- Decode compute buffer VRAM: `154.33 -> 88.33 MiB` (`-66.0 MiB`).
+- 1-token greedy decode (`tg=64` @ 41.6k ctx): `20.88 -> 21.37 t/s` (`+2.3%`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745`.
+
+
 
 
 
