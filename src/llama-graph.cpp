@@ -1999,6 +1999,48 @@ void llm_graph_result::reset() {
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     static const bool prof_pf = getenv("LLAMA_DSV41_PROF_PREFILL") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_PREFILL")) != 0;
+    static const bool par_inp = getenv("LLAMA_PARALLEL_SET_INPUTS") == nullptr || atoi(getenv("LLAMA_PARALLEL_SET_INPUTS")) != 0;
+
+    // For large prefill ubatches, overlap dsv4 attention-mask filling with dsv41 Engram NVMe gather
+    // (their input tensors are disjoint).
+    if (par_inp && ubatch->n_tokens > 256 && inputs.size() >= 2) {
+        size_t idx_dsv4 = inputs.size();
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (dynamic_cast<llm_graph_input_dsv4 *>(inputs[i].get()) != nullptr) {
+                idx_dsv4 = i;
+                break;
+            }
+        }
+        if (idx_dsv4 < inputs.size()) {
+            double ms_dsv4 = 0.0;
+            std::thread th_dsv4([&]() {
+                const int64_t t0 = prof_pf ? ggml_time_us() : 0;
+                inputs[idx_dsv4]->set_input(ubatch);
+                if (prof_pf) {
+                    ms_dsv4 = (ggml_time_us() - t0)/1000.0;
+                }
+            });
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                if (i == idx_dsv4) {
+                    continue;
+                }
+                const int64_t t0 = prof_pf ? ggml_time_us() : 0;
+                inputs[i]->set_input(ubatch);
+                if (prof_pf) {
+                    const double ms = (ggml_time_us() - t0)/1000.0;
+                    if (ms >= 1.0) {
+                        LLAMA_LOG_INFO("  set_input[%zu] (%s): %.1f ms\n", i, typeid(*inputs[i]).name(), ms);
+                    }
+                }
+            }
+            th_dsv4.join();
+            if (prof_pf && ms_dsv4 >= 1.0) {
+                LLAMA_LOG_INFO("  set_input[%zu] (%s, parallel): %.1f ms\n", idx_dsv4, typeid(*inputs[idx_dsv4]).name(), ms_dsv4);
+            }
+            return;
+        }
+    }
+
     if (!prof_pf || ubatch->n_tokens <= 32) {
         for (auto & input : inputs) {
             input->set_input(ubatch);

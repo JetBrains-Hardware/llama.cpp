@@ -156,6 +156,23 @@ Per-input profiling revealed:
 | Total `set_inputs` pause | 3,170 ms | **2,546 ms** | **-624 ms (-20%)** |
 | **41.5k Prefill** | 2,536.6 tok/s (16.39 s) | **2,609.2 tok/s (15.93 s)** | **+2.9% (2,968 tok/s steady-state)** |
 
+---
+
+## Commit 7: Overlap `dsv4` mask fill with `dsv41` Engram gather in `set_inputs` (`src/llama-graph.cpp`)
+
+### Problem
+After multi-threading `dsv4_set_kq_mask`, `llm_graph_input_dsv4::set_input` (masks, ~1.03 s total) and `llm_graph_input_dsv41::set_input` (Engram NVMe prefetch + host gather, ~1.37 s total) still ran sequentially before each prefill ubatch, keeping the GPU idle for ~2.55 s across 3 ubatches.
+
+### Changes
+- In `llm_graph_result::set_inputs()`, for large prefill ubatches (`n_tokens > 256`), launch `llm_graph_input_dsv4::set_input` on a parallel thread concurrently with `llm_graph_input_embd` + `llm_graph_input_dsv41` (`LLAMA_PARALLEL_SET_INPUTS=0` to disable).
+
+### Measurements (`req_50k.json`, 41,565 tokens, `ub=16384`, `--ctx-checkpoints 0`, no DSpark, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1, DEPTH=2`)
+- Total `set_inputs` pause across 3 ubatches: `3,170 ms` (Commit 5) -> `2,546 ms` (Commit 6) -> **`1,989 ms`** (**-37% total**).
+- Ubatch 1 (`16384` tok): `set_inputs = 908 ms`, total `5,638 ms` (**2,906 tok/s**).
+- Ubatch 2 (`16384` tok): `set_inputs = 739 ms`, total `5,391 ms` (**3,039 tok/s**).
+- Ubatch 3 (`8797` tok): `set_inputs = 342 ms`, total `3,573 ms` (**2,462 tok/s**).
+
+
 
 
 
