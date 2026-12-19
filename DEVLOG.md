@@ -675,6 +675,12 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
     - **`dspark_exp_iq2xxs.gguf` (`4,059 MiB`, `-844 MiB` vs Q2_K, `18,418 MiB` cache -- winner):** `req_32k.json` T1 **`44.92 - 45.09 t/s`** (`11.33 - 11.38 s`, `pp=1914 - 1953 t/s`, `acc=362/443 = 81.7%`, `mean_acc=3.70`, `hit=70.6%`, `misses=27,942`, `up_tot=155,123 MiB`, `510 MiB` free VRAM); `req_50k.json` T1 `29.65 t/s` (`3.30 s`, `pp=1727.4 t/s`, `acc=72/97 = 74.2%`, `mean_acc=3.77`, `hit=56.7%`).
     - `dspark_exp_iq1m.gguf` (`3,552 MiB`, `-1,350 MiB` vs Q2_K, `18,566 MiB` cache): `req_32k.json` T1 `42.44 t/s` (`12.04 s`, `pp=1992.2 t/s`, `acc=358/464 = 77.2%`, `mean_acc=3.52`, `hit=70.7%`, `n=150 total=60.59 ms/step`); slight acceptance dip (`3.52` vs `3.70`) offset the cache gain.
 
+---
+
+## Commit 40: Update `PASSDOWN-decode.md` with Commit 39, Priority #3 drafter quantization, and roofline/ideal-cache handoff (`PASSDOWN-decode.md`)
+
+- Recorded Commit 39 (`7c6cf678c`, split-K/float4 F32 `mmvf` + `sm_120` `mmq-few` crossover: `43.00 t/s` on `req_32k.json` T1, `64/64` parity) and Priority #3 (`dspark_exp_iq2xxs.gguf` `4,059 MiB` + `18,418 MiB` MoE cache: `44.92 - 45.09 t/s` on `req_32k.json` T1, `acc=81.7%`, `mean_acc=3.70`), and added next-session handoff for full decode VRAM breakdown, per-stage timing, hardware roofline limits (GPU compute, HBM3e VRAM read, PCIe H2D, DDR5), and Belady-optimal clairvoyant cache limit.
+
 
 
 

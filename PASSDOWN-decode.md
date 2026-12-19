@@ -4,22 +4,22 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
+  - `7c6cf678c` - `cuda : add split-K float4 F32 mmvf and tune sm_120 mmq-few crossover` (Commit 39)
+  - `1f91342ca` - `docs : update PASSDOWN-decode.md with Commit 37 and #2/#3 handoff` (Commit 38)
   - `4f2007192` - `ggml : cache gallocr allocation plans across graph topologies` (Commit 37)
   - `892dbffab` - `docs : update PASSDOWN-decode.md with Commits 34-35 and #1/#2/#3 handoff` (Commit 36)
   - `8c60f563b` - `speculative : default --spec-draft-n-max to block_size for anchor-first DSpark drafts` (Commit 35)
-  - `6fbca18be` - `cuda : tune DKQ=512 DV=512 MMA FlashAttention and enable V_is_K_view` (Commit 34)
-  - `077b11be8` - `docs : update PASSDOWN-decode.md with Commit 32, Fix #2 plan, and optimization backlog` (Commit 33)
 - **Repo Rules (`AGENTS.md`):**
   - Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity). Use ASCII only and `Assisted-by:` trailer. Ask user confirmation before `git commit`.
   - **Do NOT focus on or optimize for repeated-request Turn 2 (T2) benchmarks**: in real life requests are never repeated. Always measure realistic single-turn / first-turn decode (`req_50k.json` T1 and `req_32k.json` T1).
 - **Hardware:** Windows 11 RTX 5090 (32,606 MiB VRAM, `sm_120`, 1,792 GB/s HBM3e, `asyncEngineCount=1`, uncached DDR5-backed WDDM H2D peak `41.0 GB/s` = `38.2 GiB/s`) + Ryzen 9 9950X3D (16C/32T Zen 5 AVX-512, `67-70 GB/s` 2-channel DDR5 shared between CPU and PCIe DMA) + 192 GiB DDR5.
 - **Target Model:** `models/deepseek-v4.1-flash-1214/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf` (40 layers, `n_embd=5120`, `n_expert=384`, `n_expert_used=6`, 149.6 GiB routed experts 100% pinned in RAM via `LLAMA_MOE_CACHE_PIN_FRAC=0.82` = `9.74 MiB/expert`: 15L `iq2_s`, 15L `iq3_xxs`, 6L `iq2_xs`, 3L `iq2_xxs`, 1L `q2_K`; 7.36 GiB dense on GPU; 125.9 GiB Engram lazy-mmap on NVMe).
-- **Drafter:** `engine-experiments/tmp/dspark_exp_q2k.gguf` (`4,902 MiB`, Q2_K experts + Q8_0 dense/Markov/attn; `650 MiB` VRAM with `-cmoed`, `~8.9 ms/step` draft, `n_draft=3` default).
+- **Drafter:** `engine-experiments/tmp/dspark_exp_iq2xxs.gguf` (`4,059 MiB`, IQ2_XXS routed experts + Q8_0 dense/attn + BF16 Markov + F32 hc_fn; saves `844 MiB` VRAM vs `dspark_exp_q2k.gguf` `4,902 MiB`, raising target MoE cache to `18,418 MiB`). Alternatives: `dspark_exp_iq2xs.gguf` (`4,464 MiB`, `18,014 MiB` cache), `dspark_exp_iq2s.gguf` (`4,869 MiB`), `dspark_exp_iq1m.gguf` (`3,552 MiB`).
 - **Build Command:** `cmd //c "engine-experiments\tmp\build_target.bat engine-experiments\wt-dsv41-unsloth llama-server"` (MSVC 19.44, CUDA 13.4, Ninja, `/arch:AVX512`).
 
 ## Benchmark, Profiling & Parity Commands (run from `C:/Users/erokh/junie-local-project`)
 - **Single-Turn T1 Decode Benchmark (use this, NOT T2):** `bash engine-experiments/tmp/run_t1_exp.sh <tag> <moe_mib> [extra args...]`
-  - Winning single-turn flags (`req_50k.json` T1, 43.6k ctx, 146 tok): `bash engine-experiments/tmp/run_t1_exp.sh <tag> 17200 -md engine-experiments/tmp/dspark_exp_q2k.gguf --spec-draft-n-max 5 --spec-draft-p-min 0.55`
+  - Winning single-turn flags (`req_50k.json` T1, 43.6k ctx): `bash engine-experiments/tmp/run_t1_exp.sh <tag> 18450 -md engine-experiments/tmp/dspark_exp_iq2xxs.gguf --spec-draft-p-min 0.55`
   - Long single-turn trace (`req_32k.json` T1, 28.5k ctx, 512 tok): prefix with `REQ_PATH="C:/Users/erokh/junie-local-project/engine-experiments/traces/replays/req_32k.json"`
   - Add `LLAMA_DSV41_PROF_DECODE=1` for undistorted 50-step wall-clock breakdown (`sched`, `moe_copy`, `engram`, `cuda_graph`).
   - Add `GGML_CUDA_PROF_OPS=2 GGML_CUDA_PROF_OPS_SPLITS=41 GGML_CUDA_PROF_OPS_EVERY=2050` (with `--moe-cache-cpu-share 0.0`) or `SPLITS=81 EVERY=4050` (`cs=0.45`) for CUDA-event per-op GPU timing (disables CUDA graphs).
@@ -115,26 +115,35 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
 ### Negative Result (Reverted, Do Not Retry Same Approach)
 - **CPU `MUL_MAT_ID` dead-slot skip + parallel `dst` `memset` (`ggml/src/ggml-cpu/ggml-cpu.c`):** Skipping quantization of dead `-1` rows and parallelizing `memset` of `-1` slots across 16 threads regressed `req_32k.json` T1 (`41.15 -> 38.27 t/s`) and `tg=64` (`21.40 -> 20.49 t/s`) due to cross-core L2 cache invalidations/snoops and DDR5 write contention with active PCIe H2D DMA. Reverted.
 
-## Next Session Focus: Complete Priority #2 and #3 (Atomic Commits + `DEVLOG.md` + `64/64` Parity)
+## Completed: Priority #2 & #3 (Commit 39 `7c6cf678c`)
 
-Current baseline (HEAD `4f2007192`, after Priority #1) on `req_32k.json` T1 (28.5k ctx, 512 tok, `17,164 MiB` cache, GPU `dspark_exp_q2k`, `--spec-draft-p-min 0.55`, `cs=0.45`): **`41.52 - 41.53 t/s`** (`12.30 s` eval, `pp=1929.0 t/s`, `acc=355/466 = 76.2%`, `mean_acc=3.52`, `total=62.1-78.4 ms/step`: `copy_wt=21.8-30.1 ms`, `cpu_run=35.3-39.9 ms`, `gpu_launch=2.99-8.80 ms`, `copy_inp=1.57-1.64 ms`). On `req_50k.json` T1 (43.6k ctx, 107 tok): `31.61 t/s` (`3.35 s`).
+### Priority #2: Dense `MUL_MAT` HBM3e Utilization (`ggml/src/ggml-cuda/mmvf.cu`, `ggml/src/ggml-cuda/mmq-few.cu`)
+- **Root causes found:**
+  - `hc_mixes` (`(20480, 24)` F32, 80 calls/step) got only `130 GB/s` (7.2% HBM3e): `mmvf` rejected `ne11 > 3`, `mmf` rejected `24 % 32 != 0` (falling back to cuBLAS at `k=4..6`), and `mmvf` launched only 24 blocks across 170 SMs at `k=1..3`.
+  - `ffn_moe_logits` (`(5120, 384)` F32, 40 calls/step) got only `399 GB/s` (22% HBM3e): `mmvf` rejected `ne11 > 3`, falling back to 6-12 block `mmf` across 170 SMs.
+  - Quantized dense weights (`Q8_0` 27L, `Q6_K`/`Q5_K` 13L) stayed on `mmvq` at `k=2..4` (`mmq-few` `min_ncols` was `Q5_K=3`, `Q6_K=4`, `Q8_0=5`).
+- **Changes:** Enabled Blackwell F32 `mmvf` for `ne11 <= 8` when `ne01 * ne11 <= 4096` or `mmf` unsupported; added deterministic `float4` split-K F32 `mmvf` (`k_splits` up to 16 when `ne01 < nsm`, single-kernel `k_splits=1` when `ne01 >= nsm`); lowered `sm_120` `mmq-few` `min_ncols` (`Q5_K: 2`, `Q4_K/Q6_K/Q8_0: 3`).
+- **Measurements (`dspark_exp_q2k.gguf`, `17,164 MiB` cache, `--spec-draft-p-min 0.55`, `cs=0.45`):**
+  - `req_32k.json` T1 (512 tok @ 28.5k ctx): **`43.00 t/s`** (`11.88 s`, `pp=1922.6 t/s`, `acc=359/468 = 76.7%`, `mean_acc=3.53`, steady-state `copy_wt=19.87 - 21.77 ms/step`) vs `41.52 - 41.53 t/s` (`12.30 s`) in Commit 37 (`+1.47 t/s` / `+3.5%`).
+  - `req_50k.json` T1 (99 tok @ 43.6k ctx): `30.05 t/s` (`3.26 s`, `pp=1974.4 t/s`, `acc=73/88 = 83.0%`, `mean_acc=3.92`).
+  - Parity (`check_compact_parity.py`): **`64/64` exact** (`max_lp_diff=0.077615`, `mean_lp_diff=0.003065`).
 
-### Priority #2: Dense `MUL_MAT` HBM3e Utilization (`k=1..6`) (Est. `+1.5 to +2.2 t/s`, `~3.0-4.0 ms/step`)
-- **Measured problem (`GGML_CUDA_PROF_OPS=2`):**
-  - Dense `MUL_MAT` takes `9.07 ms/step` at `k=1` and `11.64 ms/step` at `k=6` (~42% of RTX 5090 `1,792 GB/s` HBM3e).
-  - Top dense `MUL_MAT` nodes (`k=6`, per 41-split window, multiply by ~1.89 for per-target-step): `attn_out` (`0.86 ms`), `ffn_up` (`0.83 ms`), `attn_wo_a` (`0.65 ms`), `hc_mixes` (`0.64 ms`), `ffn_shexp` (`0.50 ms`), `ffn_moe_logits` (`0.39 ms`), `ffn_gate` (`0.36 ms`), `result_output` (`0.34 ms`).
-- **What to do:**
-  - Inspect exact shapes, quant types, and CUDA kernel dispatch (`mmvq` vs `mmq` vs `cublas` / `ggml_cuda_mul_mat`) for those top 7 dense `MUL_MAT` nodes at `k=1..6` in `ggml/src/ggml-cuda/mmvq.cu`, `mmq.cu`, and `ggml-cuda.cu`.
-  - Check `mmvq` vs `mmq` crossover threshold on `sm_120` at `k=2..6`, shared-expert/dense `gate+up` fusion (`ffn_gate` + `ffn_up`), or `mmvq` tile/occupancy tuning for DSV41 dense shapes.
+### Priority #3: `dspark` Routed-Expert Quantization with Imatrix
+- Generated 9-entry legacy imatrix (`engine-experiments/tmp/dspark_imatrix.dat`) for `blk.{0,1,2}.ffn_{gate,up,down}_exps.weight` and quantized `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (`7,602 MiB`) keeping dense/attn/Markov/hc_fn at `Q8_0`/`BF16`/`F32`:
+  - `dspark_exp_iq2s.gguf` (`4,869 MiB`, `17,214 MiB` cache): `req_32k.json` T1 `42.75 t/s` (`acc=83.0%`, `mean_acc=3.69`).
+  - `dspark_exp_iq2xs.gguf` (`4,464 MiB`, `18,014 MiB` cache): `req_32k.json` T1 **`44.32 t/s`** (`11.53 s`, `pp=1950.1 t/s`, `acc=79.5%`, `mean_acc=3.64`, `hit=69.8%`); `req_50k.json` T1 `29.51 t/s` (`3.32 s`, `pp=2095.3 t/s`, `acc=75.0%`, `mean_acc=3.77`).
+  - **`dspark_exp_iq2xxs.gguf` (`4,059 MiB`, `-844 MiB` vs Q2_K, `18,418 MiB` cache -- winner):** `req_32k.json` T1 **`44.92 - 45.09 t/s`** (`11.33 - 11.38 s`, `pp=1914 - 1953 t/s`, `acc=362/443 = 81.7%`, `mean_acc=3.70`, `hit=70.6%`, `misses=27,942`, `up_tot=155,123 MiB`, `510 MiB` free VRAM); `req_50k.json` T1 `29.65 t/s` (`3.30 s`, `pp=1727.4 t/s`, `acc=74.2%`, `mean_acc=3.77`, `hit=56.7%`).
+  - `dspark_exp_iq1m.gguf` (`3,552 MiB`, `-1,350 MiB` vs Q2_K, `18,566 MiB` cache): `req_32k.json` T1 `42.44 t/s` (`acc=77.2%`, `mean_acc=3.52`, `hit=70.7%`, `n=150 total=60.59 ms/step`).
 
-### Priority #3: Quantize `dspark` Routed Experts to `IQ2_XS` / `IQ2_S` with Imatrix (Est. `+1.2 to +2.0 t/s`, `~1.8-2.8 ms/step`)
-- **Measured problem:**
-  - `engine-experiments/tmp/dspark_exp_q2k.gguf` takes `4,902 MiB` VRAM (`4.25 GiB` Q2_K experts + `650 MiB` Q8_0 dense/attn/Markov), limiting target MoE cache to `17,164 MiB` (`cpu_run=36-39 ms/step`).
-  - `llama-quantize --allow-requantize --tensor-type "_exps\.=iq2_xs"` failed because `IQ2_XS`/`IQ2_S` require an `--imatrix` file (`models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` has `mxfp4` experts).
-- **What to do:**
-  - Generate an importance matrix for `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (via `llama-imatrix` or synthetic/calibration text — note `dspark` is a `dflash` draft model, so check if `llama-imatrix` supports `dflash` or if a lightweight imatrix / `llama-quantize` flag/workaround is needed; keep dense/attn/Markov/confidence head at `Q8_0`).
-  - Quantize routed experts (`_exps\.`) to `IQ2_XS` (`~2.31 bpw` -> `~3.0 GiB` experts, `~3.6-3.7 GiB` total VRAM -> **`+1,200-1,300 MiB` VRAM** returned to target MoE cache: `--moe-cache-mib 18400`) and `IQ2_S` (`~2.5 bpw`).
-  - Verify draft acceptance rate on `req_32k.json` T1 and `req_50k.json` T1 doesn't drop, and measure net single-turn T1 speedup with the larger MoE cache.
+### Next Session Focus: Decode VRAM Budget, Per-Stage Timing, Theoretical Hardware Roofline, and Belady-Optimal Ideal Cache Limit
+- Build a complete, verified analytical + measured table for realistic single-turn decode (`req_32k.json` T1 and `req_50k.json` T1, winning config: `dspark_exp_iq2xxs.gguf`, `--moe-cache-mib 18450`, `--spec-draft-p-min 0.55`, `cs=0.45`):
+  1. **VRAM breakdown during decode** (target dense weights `7,356 MiB`, target MoE cache `18,418 MiB`, target KV + compute buffers, drafter `4,059 MiB` + KV/compute, CUDA context / WDDM overhead, free VRAM `~510 MiB`, total `32,606 MiB`).
+  2. **Per-stage decode timing** (draft step, attention + Q/K/V/O + FlashAttn + concat/HCA, router + top-k + MoE cache lookup/LRU, routed MoE GPU hits vs PCIe H2D DMA vs CPU AVX-512 experts, shared expert + HC pre/post/comb, lm_head/sampling, CUDA graph launch / host overhead).
+  3. **Theoretical hardware limits for every stage**:
+     - **GPU compute limit** (RTX 5090 `sm_120` FP16/BF16/INT8/FP32 FLOPs)
+     - **VRAM HBM3e read limit** (`1,792 GB/s` theoretical; exact bytes read per stage)
+     - **PCIe H2D read limit** (Windows WDDM uncached DDR5-backed peak `41.0 GB/s` = `38.2 GiB/s`; also joint 2-channel DDR5 ceiling `67-70 GB/s` shared with CPU experts)
+     - **Ideal / clairvoyant cache limit (Belady's MIN algorithm)**: trace exact expert IDs selected per layer across `req_32k.json` T1 (and `req_50k.json` T1), simulate Belady's optimal offline eviction at `18,418 MiB` cache capacity (exact slot count per layer) vs current LRU, and compute the resulting minimum misses, minimum PCIe/DDR5 transfer time, and theoretical decode `t/s` ceiling!
 
 ### Remaining Lower-Priority Backlog (After #1, #2, #3)
 - **#4:** Eliminate 38x `k_all = ggml_concat(raw_k, comp_k, 2)` copy (`~2.0 ms/step` at `k=6`, `+0.8 to +1.1 t/s`).
