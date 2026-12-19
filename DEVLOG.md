@@ -512,6 +512,25 @@ In `src/models/deepseek41.cpp:1102-1120`, sparse gathered attention repeated `ra
 - 1-token greedy decode (`tg=64` @ 41.6k ctx): `20.88 -> 21.37 t/s` (`+2.3%`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.048509`, `mean_lp_diff=0.001745`.
 
+---
+
+## Commit 28: AVX-512 i-quant dot products and multi-token `IQ2_S`/`IQ2_XS` CPU kernels (`ggml/src/ggml-cpu/arch/x86/quants.c`)
+
+### Problem
+97.5% of DeepSeek-V4.1-Flash UD-IQ2_XXS routed experts are `IQ2_S` (15 layers, 37.5%), `IQ3_XXS` (15 layers, 37.5%), `IQ2_XS` (6 layers, 15.0%), and `IQ2_XXS` (3 layers, 7.5%). In `ggml-cpu/arch/x86/quants.c`, none of these 4 formats had AVX-512 implementations (despite `/arch:AVX512` being enabled on Zen 5), and `IQ2_S` + `IQ2_XS` (52.5% of layers) were completely missing from `ggml_cpu_vec_dot_multi()`, forcing single-token weight re-decoding across the 5-token verify step.
+
+### Changes
+- `ggml/src/ggml-cpu/arch/x86/quants.c`:
+  - Added `#if defined(__AVX512BW__) && defined(__AVX512VL__)` 512-bit paths (64 values/iter, `_mm512_mask_sub_epi8` + `_mm512_maddubs_epi16` + `_mm512_madd_epi16`) for single-token and multi-token `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, and `IQ3_XXS`.
+  - Added `ggml_vec_dot_iq2_xs_q8_K_multi` and `ggml_vec_dot_iq2_s_q8_K_multi` and wired both into `ggml_cpu_vec_dot_multi()`.
+
+### Measurements (`req_50k.json`, `dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache, `cpu_share=0.45`)
+- Verify step (`LLAMA_DSV41_PROF_DECODE=1`, steady-state window `n=200`): `67.88 -> 64.69 ms/step` (`-3.19 ms/step`, `-4.7%`); `cpu_run` per expert `0.440 -> 0.424 ms` (`39.67 -> 36.24 ms`, saturating ~52.7 GB/s combined CPU+PCIe DDR5 bandwidth out of 67 GB/s peak).
+- 1-token greedy decode (`tg=64` @ 41.6k ctx): `21.37 -> 21.55 t/s` (`+0.8%`), prefill `3189.4 -> 3350.7 t/s` (`+5.1%`).
+- Note on T2-512 `req_50k.json`: T1 `33.05 t/s`, T2 `37.47 t/s` (draft acceptance shifted `3.12 -> 3.02` due to 512-bit float reduction order, adding 5 verify steps; per-step verify time improved `-4.7%`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.057666`, `mean_lp_diff=0.001928`.
+
+
 
 
 

@@ -2872,6 +2872,23 @@ static const int8_t keven_signs_q2xs[1024] = {
 };
 #endif
 
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+static inline __m512i iq_avx512_scales4(int s0, int s1, int s2, int s3) {
+    const __m512i idx = _mm512_set_epi16(
+        3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2,
+        1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    const uint64_t packed = (uint64_t)(uint16_t)s0
+                          | ((uint64_t)(uint16_t)s1 << 16)
+                          | ((uint64_t)(uint16_t)s2 << 32)
+                          | ((uint64_t)(uint16_t)s3 << 48);
+    return _mm512_permutexvar_epi16(idx, _mm512_set1_epi64((long long)packed));
+}
+
+static inline float iq_avx512_hsum_f32(__m512 v) {
+    return hsum_float_8(_mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1)));
+}
+#endif
+
 void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(n % QK_K == 0);
     assert(nrc == 1);
@@ -2885,7 +2902,45 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t * GGML_RESTRICT q2 = (const uint8_t *)x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+        __m512i sumi = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            uint32_t a[4];
+            memcpy(a, q2 + 16*j, 16);
+            const uint32_t a0 = a[0], a1 = a[1], b0 = a[2], b1 = a[3];
+            const __m512i g = _mm512_set_epi64(
+                (long long)iq2xxs_grid[(b0 >> 24) & 255], (long long)iq2xxs_grid[(b0 >> 16) & 255],
+                (long long)iq2xxs_grid[(b0 >>  8) & 255], (long long)iq2xxs_grid[(b0 >>  0) & 255],
+                (long long)iq2xxs_grid[(a0 >> 24) & 255], (long long)iq2xxs_grid[(a0 >> 16) & 255],
+                (long long)iq2xxs_grid[(a0 >>  8) & 255], (long long)iq2xxs_grid[(a0 >>  0) & 255]);
+            const uint64_t sm = (uint64_t)ksigns_iq2xs[(a1 >>  0) & 127]
+                              | ((uint64_t)ksigns_iq2xs[(a1 >>  7) & 127] <<  8)
+                              | ((uint64_t)ksigns_iq2xs[(a1 >> 14) & 127] << 16)
+                              | ((uint64_t)ksigns_iq2xs[(a1 >> 21) & 127] << 24)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >>  0) & 127] << 32)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >>  7) & 127] << 40)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >> 14) & 127] << 48)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >> 21) & 127] << 56);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const int sa = 2*(int)(a1 >> 28) + 1;
+            const int sb = 2*(int)(b1 >> 28) + 1;
+            const __m512i sc  = iq_avx512_scales4(sa, sa, sb, sb);
+            const __m512i q8v = _mm512_loadu_si512((const __m512i *)(q8 + 64*j));
+            const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+            const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+            sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(dot, sc));
+        }
+        accumf = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), accumf);
+    }
+    *s = 0.125f * iq_avx512_hsum_f32(accumf);
+
+#elif defined(__AVX2__)
 
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
 
@@ -3003,7 +3058,43 @@ void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint16_t * GGML_RESTRICT qs = x[i].qs;
+        const uint8_t  * GGML_RESTRICT sc8 = x[i].scales;
+        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
+        __m512i sumi = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t * v = qs + 8*j;
+            const __m512i g = _mm512_set_epi64(
+                (long long)iq2xs_grid[v[7] & 511], (long long)iq2xs_grid[v[6] & 511],
+                (long long)iq2xs_grid[v[5] & 511], (long long)iq2xs_grid[v[4] & 511],
+                (long long)iq2xs_grid[v[3] & 511], (long long)iq2xs_grid[v[2] & 511],
+                (long long)iq2xs_grid[v[1] & 511], (long long)iq2xs_grid[v[0] & 511]);
+            const uint64_t sm = (uint64_t)ksigns_iq2xs[v[0] >> 9]
+                              | ((uint64_t)ksigns_iq2xs[v[1] >> 9] <<  8)
+                              | ((uint64_t)ksigns_iq2xs[v[2] >> 9] << 16)
+                              | ((uint64_t)ksigns_iq2xs[v[3] >> 9] << 24)
+                              | ((uint64_t)ksigns_iq2xs[v[4] >> 9] << 32)
+                              | ((uint64_t)ksigns_iq2xs[v[5] >> 9] << 40)
+                              | ((uint64_t)ksigns_iq2xs[v[6] >> 9] << 48)
+                              | ((uint64_t)ksigns_iq2xs[v[7] >> 9] << 56);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const uint8_t s0 = sc8[2*j], s1 = sc8[2*j + 1];
+            const __m512i sc  = iq_avx512_scales4(2*(s0 & 15) + 1, 2*(s0 >> 4) + 1, 2*(s1 & 15) + 1, 2*(s1 >> 4) + 1);
+            const __m512i q8v = _mm512_loadu_si512((const __m512i *)(q8 + 64*j));
+            const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+            const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+            sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(dot, sc));
+        }
+        accumf = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), accumf);
+    }
+    *s = 0.125f * iq_avx512_hsum_f32(accumf);
+
+#elif defined(__AVX2__)
 
     const __m256i mone = _mm256_set1_epi8(1);
     static const char block_sign_shuffle_mask_1[32] = {
@@ -3442,7 +3533,40 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t * GGML_RESTRICT qs  = x[i].qs;
+        const uint8_t * GGML_RESTRICT sgn = x[i].qs + QK_K/8;
+        const uint8_t * GGML_RESTRICT qh  = x[i].qh;
+        const uint8_t * GGML_RESTRICT sc8 = x[i].scales;
+        const int8_t  * GGML_RESTRICT q8  = y[i].qs;
+        __m512i sumi = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t * q = qs + 8*j;
+            const uint8_t h0 = qh[2*j], h1 = qh[2*j + 1];
+            const __m512i g = _mm512_set_epi64(
+                (long long)iq2s_grid[q[7] | ((h1 << 2) & 0x300)], (long long)iq2s_grid[q[6] | ((h1 << 4) & 0x300)],
+                (long long)iq2s_grid[q[5] | ((h1 << 6) & 0x300)], (long long)iq2s_grid[q[4] | ((h1 << 8) & 0x300)],
+                (long long)iq2s_grid[q[3] | ((h0 << 2) & 0x300)], (long long)iq2s_grid[q[2] | ((h0 << 4) & 0x300)],
+                (long long)iq2s_grid[q[1] | ((h0 << 6) & 0x300)], (long long)iq2s_grid[q[0] | ((h0 << 8) & 0x300)]);
+            uint64_t sm;
+            memcpy(&sm, sgn + 8*j, 8);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const uint8_t s0 = sc8[2*j], s1 = sc8[2*j + 1];
+            const __m512i sc  = iq_avx512_scales4(2*(s0 & 15) + 1, 2*(s0 >> 4) + 1, 2*(s1 & 15) + 1, 2*(s1 >> 4) + 1);
+            const __m512i q8v = _mm512_loadu_si512((const __m512i *)(q8 + 64*j));
+            const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+            const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+            sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(dot, sc));
+        }
+        accumf = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), accumf);
+    }
+    *s = 0.125f * iq_avx512_hsum_f32(accumf);
+
+#elif defined(__AVX2__)
     // read once (a benign race: every thread computes the same value)
     static int gather_state = -1;
     int gather = gather_state;
@@ -3568,7 +3692,47 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t * GGML_RESTRICT q3  = x[i].qs;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        const int8_t  * GGML_RESTRICT q8  = y[i].qs;
+        __m512i sumi = _mm512_setzero_si512();
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t * q = q3 + 16*j;
+            const __m512i g = _mm512_set_epi32(
+                (int)iq3xxs_grid[q[15]], (int)iq3xxs_grid[q[14]], (int)iq3xxs_grid[q[13]], (int)iq3xxs_grid[q[12]],
+                (int)iq3xxs_grid[q[11]], (int)iq3xxs_grid[q[10]], (int)iq3xxs_grid[q[ 9]], (int)iq3xxs_grid[q[ 8]],
+                (int)iq3xxs_grid[q[ 7]], (int)iq3xxs_grid[q[ 6]], (int)iq3xxs_grid[q[ 5]], (int)iq3xxs_grid[q[ 4]],
+                (int)iq3xxs_grid[q[ 3]], (int)iq3xxs_grid[q[ 2]], (int)iq3xxs_grid[q[ 1]], (int)iq3xxs_grid[q[ 0]]);
+            uint32_t aux32[2];
+            memcpy(aux32, gas + 8*j, 8);
+            const uint32_t a = aux32[0], c = aux32[1];
+            const uint64_t sm = (uint64_t)ksigns_iq2xs[(a >>  0) & 127]
+                              | ((uint64_t)ksigns_iq2xs[(a >>  7) & 127] <<  8)
+                              | ((uint64_t)ksigns_iq2xs[(a >> 14) & 127] << 16)
+                              | ((uint64_t)ksigns_iq2xs[(a >> 21) & 127] << 24)
+                              | ((uint64_t)ksigns_iq2xs[(c >>  0) & 127] << 32)
+                              | ((uint64_t)ksigns_iq2xs[(c >>  7) & 127] << 40)
+                              | ((uint64_t)ksigns_iq2xs[(c >> 14) & 127] << 48)
+                              | ((uint64_t)ksigns_iq2xs[(c >> 21) & 127] << 56);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const int sa = 2*(int)(a >> 28) + 1;
+            const int sb = 2*(int)(c >> 28) + 1;
+            const __m512i sc  = iq_avx512_scales4(sa, sa, sb, sb);
+            const __m512i q8v = _mm512_loadu_si512((const __m512i *)(q8 + 64*j));
+            const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+            const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+            sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(dot, sc));
+        }
+        accumf = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), accumf);
+    }
+    *s = 0.25f * iq_avx512_hsum_f32(accumf);
+
+#elif defined(__AVX2__)
 
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
 
@@ -4658,6 +4822,57 @@ GGML_VDM_INLINE void ggml_vec_dot_iq1_s_q8_K_multi_n(int n, float * GGML_RESTRIC
 GGML_VDM_INLINE void ggml_vec_dot_iq2_xxs_q8_K_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
     const block_iq2_xxs * GGML_RESTRICT x = vx;
     const int nb = n / QK_K;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf[GGML_VDM_MAX];
+    for (int c = 0; c < nc; ++c) {
+        accumf[c] = _mm512_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8_t * GGML_RESTRICT q2 = (const uint8_t *)x[i].qs;
+        __m512i sumi[GGML_VDM_MAX];
+        for (int c = 0; c < nc; ++c) {
+            sumi[c] = _mm512_setzero_si512();
+        }
+        for (int j = 0; j < 4; ++j) {
+            uint32_t a[4];
+            memcpy(a, q2 + 16*j, 16);
+            const uint32_t a0 = a[0], a1 = a[1], b0 = a[2], b1 = a[3];
+            const __m512i g = _mm512_set_epi64(
+                (long long)iq2xxs_grid[(b0 >> 24) & 255], (long long)iq2xxs_grid[(b0 >> 16) & 255],
+                (long long)iq2xxs_grid[(b0 >>  8) & 255], (long long)iq2xxs_grid[(b0 >>  0) & 255],
+                (long long)iq2xxs_grid[(a0 >> 24) & 255], (long long)iq2xxs_grid[(a0 >> 16) & 255],
+                (long long)iq2xxs_grid[(a0 >>  8) & 255], (long long)iq2xxs_grid[(a0 >>  0) & 255]);
+            const uint64_t sm = (uint64_t)ksigns_iq2xs[(a1 >>  0) & 127]
+                              | ((uint64_t)ksigns_iq2xs[(a1 >>  7) & 127] <<  8)
+                              | ((uint64_t)ksigns_iq2xs[(a1 >> 14) & 127] << 16)
+                              | ((uint64_t)ksigns_iq2xs[(a1 >> 21) & 127] << 24)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >>  0) & 127] << 32)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >>  7) & 127] << 40)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >> 14) & 127] << 48)
+                              | ((uint64_t)ksigns_iq2xs[(b1 >> 21) & 127] << 56);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const int sa = 2*(int)(a1 >> 28) + 1;
+            const int sb = 2*(int)(b1 >> 28) + 1;
+            const __m512i sc = iq_avx512_scales4(sa, sa, sb, sb);
+            for (int c = 0; c < nc; ++c) {
+                const int8_t * GGML_RESTRICT q8 = ((const block_q8_K *)vy[c])[i].qs + 64*j;
+                const __m512i q8v = _mm512_loadu_si512((const __m512i *)q8);
+                const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+                const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+                sumi[c] = _mm512_add_epi32(sumi[c], _mm512_madd_epi16(dot, sc));
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            const float d = xd * ((const block_q8_K *)vy[c])[i].d;
+            accumf[c] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi[c]), accumf[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        s[c] = 0.125f * iq_avx512_hsum_f32(accumf[c]);
+    }
+#else
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[4];
     const uint8_t * aux8 = (const uint8_t *)aux32;
@@ -4706,6 +4921,120 @@ GGML_VDM_INLINE void ggml_vec_dot_iq2_xxs_q8_K_multi_n(int n, float * GGML_RESTR
     for (int c = 0; c < nc; ++c) {
         s[c] = 0.125f * hsum_float_8(accumf[c]);
     }
+#endif
+}
+
+GGML_VDM_INLINE void ggml_vec_dot_iq2_xs_q8_K_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
+    const block_iq2_xs * GGML_RESTRICT x = vx;
+    const int nb = n / QK_K;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf[GGML_VDM_MAX];
+    for (int c = 0; c < nc; ++c) {
+        accumf[c] = _mm512_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint16_t * GGML_RESTRICT qs  = x[i].qs;
+        const uint8_t  * GGML_RESTRICT sc8 = x[i].scales;
+        __m512i sumi[GGML_VDM_MAX];
+        for (int c = 0; c < nc; ++c) {
+            sumi[c] = _mm512_setzero_si512();
+        }
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t * v = qs + 8*j;
+            const __m512i g = _mm512_set_epi64(
+                (long long)iq2xs_grid[v[7] & 511], (long long)iq2xs_grid[v[6] & 511],
+                (long long)iq2xs_grid[v[5] & 511], (long long)iq2xs_grid[v[4] & 511],
+                (long long)iq2xs_grid[v[3] & 511], (long long)iq2xs_grid[v[2] & 511],
+                (long long)iq2xs_grid[v[1] & 511], (long long)iq2xs_grid[v[0] & 511]);
+            const uint64_t sm = (uint64_t)ksigns_iq2xs[v[0] >> 9]
+                              | ((uint64_t)ksigns_iq2xs[v[1] >> 9] <<  8)
+                              | ((uint64_t)ksigns_iq2xs[v[2] >> 9] << 16)
+                              | ((uint64_t)ksigns_iq2xs[v[3] >> 9] << 24)
+                              | ((uint64_t)ksigns_iq2xs[v[4] >> 9] << 32)
+                              | ((uint64_t)ksigns_iq2xs[v[5] >> 9] << 40)
+                              | ((uint64_t)ksigns_iq2xs[v[6] >> 9] << 48)
+                              | ((uint64_t)ksigns_iq2xs[v[7] >> 9] << 56);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const uint8_t s0 = sc8[2*j], s1 = sc8[2*j + 1];
+            const __m512i sc = iq_avx512_scales4(2*(s0 & 15) + 1, 2*(s0 >> 4) + 1, 2*(s1 & 15) + 1, 2*(s1 >> 4) + 1);
+            for (int c = 0; c < nc; ++c) {
+                const int8_t * GGML_RESTRICT q8 = ((const block_q8_K *)vy[c])[i].qs + 64*j;
+                const __m512i q8v = _mm512_loadu_si512((const __m512i *)q8);
+                const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+                const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+                sumi[c] = _mm512_add_epi32(sumi[c], _mm512_madd_epi16(dot, sc));
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            const float d = xd * ((const block_q8_K *)vy[c])[i].d;
+            accumf[c] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi[c]), accumf[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        s[c] = 0.125f * iq_avx512_hsum_f32(accumf[c]);
+    }
+#else
+    for (int c = 0; c < nc; ++c) {
+        ggml_vec_dot_iq2_xs_q8_K(n, &s[c], 0, vx, 0, vy[c], 0, 1);
+    }
+#endif
+}
+
+GGML_VDM_INLINE void ggml_vec_dot_iq2_s_q8_K_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
+    const block_iq2_s * GGML_RESTRICT x = vx;
+    const int nb = n / QK_K;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf[GGML_VDM_MAX];
+    for (int c = 0; c < nc; ++c) {
+        accumf[c] = _mm512_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8_t * GGML_RESTRICT qs  = x[i].qs;
+        const uint8_t * GGML_RESTRICT sgn = x[i].qs + QK_K/8;
+        const uint8_t * GGML_RESTRICT qh  = x[i].qh;
+        const uint8_t * GGML_RESTRICT sc8 = x[i].scales;
+        __m512i sumi[GGML_VDM_MAX];
+        for (int c = 0; c < nc; ++c) {
+            sumi[c] = _mm512_setzero_si512();
+        }
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t * q = qs + 8*j;
+            const uint8_t h0 = qh[2*j], h1 = qh[2*j + 1];
+            const __m512i g = _mm512_set_epi64(
+                (long long)iq2s_grid[q[7] | ((h1 << 2) & 0x300)], (long long)iq2s_grid[q[6] | ((h1 << 4) & 0x300)],
+                (long long)iq2s_grid[q[5] | ((h1 << 6) & 0x300)], (long long)iq2s_grid[q[4] | ((h1 << 8) & 0x300)],
+                (long long)iq2s_grid[q[3] | ((h0 << 2) & 0x300)], (long long)iq2s_grid[q[2] | ((h0 << 4) & 0x300)],
+                (long long)iq2s_grid[q[1] | ((h0 << 6) & 0x300)], (long long)iq2s_grid[q[0] | ((h0 << 8) & 0x300)]);
+            uint64_t sm;
+            memcpy(&sm, sgn + 8*j, 8);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const uint8_t s0 = sc8[2*j], s1 = sc8[2*j + 1];
+            const __m512i sc = iq_avx512_scales4(2*(s0 & 15) + 1, 2*(s0 >> 4) + 1, 2*(s1 & 15) + 1, 2*(s1 >> 4) + 1);
+            for (int c = 0; c < nc; ++c) {
+                const int8_t * GGML_RESTRICT q8 = ((const block_q8_K *)vy[c])[i].qs + 64*j;
+                const __m512i q8v = _mm512_loadu_si512((const __m512i *)q8);
+                const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+                const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+                sumi[c] = _mm512_add_epi32(sumi[c], _mm512_madd_epi16(dot, sc));
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            const float d = xd * ((const block_q8_K *)vy[c])[i].d;
+            accumf[c] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi[c]), accumf[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        s[c] = 0.125f * iq_avx512_hsum_f32(accumf[c]);
+    }
+#else
+    for (int c = 0; c < nc; ++c) {
+        ggml_vec_dot_iq2_s_q8_K(n, &s[c], 0, vx, 0, vy[c], 0, 1);
+    }
+#endif
 }
 
 GGML_VDM_INLINE void ggml_vec_dot_iq4_xs_q8_K_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
@@ -4977,6 +5306,59 @@ GGML_VDM_INLINE void ggml_vec_dot_q6_K_q8_K_multi_n(int n, float * GGML_RESTRICT
 GGML_VDM_INLINE void ggml_vec_dot_iq3_xxs_q8_K_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
     const block_iq3_xxs * GGML_RESTRICT x = vx;
     const int nb = n / QK_K;
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accumf[GGML_VDM_MAX];
+    for (int c = 0; c < nc; ++c) {
+        accumf[c] = _mm512_setzero_ps();
+    }
+    for (int i = 0; i < nb; ++i) {
+        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8_t * GGML_RESTRICT q3  = x[i].qs;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        __m512i sumi[GGML_VDM_MAX];
+        for (int c = 0; c < nc; ++c) {
+            sumi[c] = _mm512_setzero_si512();
+        }
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t * q = q3 + 16*j;
+            const __m512i g = _mm512_set_epi32(
+                (int)iq3xxs_grid[q[15]], (int)iq3xxs_grid[q[14]], (int)iq3xxs_grid[q[13]], (int)iq3xxs_grid[q[12]],
+                (int)iq3xxs_grid[q[11]], (int)iq3xxs_grid[q[10]], (int)iq3xxs_grid[q[ 9]], (int)iq3xxs_grid[q[ 8]],
+                (int)iq3xxs_grid[q[ 7]], (int)iq3xxs_grid[q[ 6]], (int)iq3xxs_grid[q[ 5]], (int)iq3xxs_grid[q[ 4]],
+                (int)iq3xxs_grid[q[ 3]], (int)iq3xxs_grid[q[ 2]], (int)iq3xxs_grid[q[ 1]], (int)iq3xxs_grid[q[ 0]]);
+            uint32_t aux32[2];
+            memcpy(aux32, gas + 8*j, 8);
+            const uint32_t a = aux32[0], c0 = aux32[1];
+            const uint64_t sm = (uint64_t)ksigns_iq2xs[(a >>  0) & 127]
+                              | ((uint64_t)ksigns_iq2xs[(a >>  7) & 127] <<  8)
+                              | ((uint64_t)ksigns_iq2xs[(a >> 14) & 127] << 16)
+                              | ((uint64_t)ksigns_iq2xs[(a >> 21) & 127] << 24)
+                              | ((uint64_t)ksigns_iq2xs[(c0 >>  0) & 127] << 32)
+                              | ((uint64_t)ksigns_iq2xs[(c0 >>  7) & 127] << 40)
+                              | ((uint64_t)ksigns_iq2xs[(c0 >> 14) & 127] << 48)
+                              | ((uint64_t)ksigns_iq2xs[(c0 >> 21) & 127] << 56);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const int sa = 2*(int)(a >> 28) + 1;
+            const int sb = 2*(int)(c0 >> 28) + 1;
+            const __m512i sc = iq_avx512_scales4(sa, sa, sb, sb);
+            for (int c = 0; c < nc; ++c) {
+                const int8_t * GGML_RESTRICT q8 = ((const block_q8_K *)vy[c])[i].qs + 64*j;
+                const __m512i q8v = _mm512_loadu_si512((const __m512i *)q8);
+                const __m512i q8s = _mm512_mask_sub_epi8(q8v, m, zero, q8v);
+                const __m512i dot = _mm512_maddubs_epi16(g, q8s);
+                sumi[c] = _mm512_add_epi32(sumi[c], _mm512_madd_epi16(dot, sc));
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            const float d = xd * ((const block_q8_K *)vy[c])[i].d;
+            accumf[c] = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi[c]), accumf[c]);
+        }
+    }
+    for (int c = 0; c < nc; ++c) {
+        s[c] = 0.25f * iq_avx512_hsum_f32(accumf[c]);
+    }
+#else
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[2];
     __m256 accumf[GGML_VDM_MAX] = {0};
@@ -5029,6 +5411,7 @@ GGML_VDM_INLINE void ggml_vec_dot_iq3_xxs_q8_K_multi_n(int n, float * GGML_RESTR
     for (int c = 0; c < nc; ++c) {
         s[c] = 0.25f * hsum_float_8(accumf[c]);
     }
+#endif
 }
 
 GGML_VDM_INLINE void ggml_vec_dot_mxfp4_q8_0_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
@@ -5088,6 +5471,8 @@ GGML_VDM_DISPATCH(ggml_vec_dot_iq3_s_q8_K_multi)
 GGML_VDM_DISPATCH(ggml_vec_dot_iq4_nl_q8_0_multi)
 GGML_VDM_DISPATCH(ggml_vec_dot_iq1_s_q8_K_multi)
 GGML_VDM_DISPATCH(ggml_vec_dot_iq2_xxs_q8_K_multi)
+GGML_VDM_DISPATCH(ggml_vec_dot_iq2_xs_q8_K_multi)
+GGML_VDM_DISPATCH(ggml_vec_dot_iq2_s_q8_K_multi)
 GGML_VDM_DISPATCH(ggml_vec_dot_iq4_xs_q8_K_multi)
 GGML_VDM_DISPATCH(ggml_vec_dot_q4_K_q8_K_multi)
 GGML_VDM_DISPATCH(ggml_vec_dot_q5_K_q8_K_multi)
@@ -5103,6 +5488,8 @@ ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type) {
         case GGML_TYPE_IQ4_NL: return ggml_vec_dot_iq4_nl_q8_0_multi;
         case GGML_TYPE_IQ1_S:   return ggml_vec_dot_iq1_s_q8_K_multi;
         case GGML_TYPE_IQ2_XXS: return ggml_vec_dot_iq2_xxs_q8_K_multi;
+        case GGML_TYPE_IQ2_XS:  return ggml_vec_dot_iq2_xs_q8_K_multi;
+        case GGML_TYPE_IQ2_S:   return ggml_vec_dot_iq2_s_q8_K_multi;
         case GGML_TYPE_IQ4_XS:  return ggml_vec_dot_iq4_xs_q8_K_multi;
         case GGML_TYPE_Q4_K:    return ggml_vec_dot_q4_K_q8_K_multi;
         case GGML_TYPE_Q5_K:    return ggml_vec_dot_q5_K_q8_K_multi;
