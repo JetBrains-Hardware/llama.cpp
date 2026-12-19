@@ -3950,6 +3950,38 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     return { type };
 }
 
+int32_t common_speculative_default_n_max_from_gguf(const std::string & path) {
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return 0;
+    }
+
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING ||
+            std::string(gguf_get_val_str(gguf_ctx.get(), arch_id)) != "dflash") {
+        return 0;
+    }
+
+    // anchor-first DSpark drafts up to block_size tokens per pass
+    const int64_t anchor_id = gguf_find_key(gguf_ctx.get(), "dflash.sample_from_anchor");
+    if (anchor_id < 0 || gguf_get_kv_type(gguf_ctx.get(), anchor_id) != GGUF_TYPE_BOOL ||
+            !gguf_get_val_bool(gguf_ctx.get(), anchor_id)) {
+        return 0;
+    }
+
+    const int64_t bs_id = gguf_find_key(gguf_ctx.get(), "dflash.block_size");
+    if (bs_id < 0 || gguf_get_kv_type(gguf_ctx.get(), bs_id) != GGUF_TYPE_UINT32) {
+        return 0;
+    }
+
+    return (int32_t) gguf_get_val_u32(gguf_ctx.get(), bs_id);
+}
+
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {
     uint32_t result = 0;
     for (size_t i = 0; i < configs.size(); i++) {

@@ -593,6 +593,15 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
+    if (!params.speculative.draft.n_max_set && !params.speculative.draft.mparams.path.empty()) {
+        const int32_t n_max_gguf = common_speculative_default_n_max_from_gguf(params.speculative.draft.mparams.path);
+        if (n_max_gguf > 0 && params.speculative.draft.n_max != n_max_gguf) {
+            LOG_INF("defaulting --spec-draft-n-max to %d from draft model metadata (was %d)\n",
+                    n_max_gguf, params.speculative.draft.n_max);
+            params.speculative.draft.n_max = n_max_gguf;
+        }
+    }
+
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||

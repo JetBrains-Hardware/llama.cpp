@@ -595,6 +595,21 @@ In `ggml_cuda_fattn_mma_get_config_ampere` (`fattn-mma-f16.cuh:87-90`, used by R
 - `req_50k.json` T1 (43.6k ctx, `n_max=5`, `p_min=0.55`, `cs=0.45`): prefill `pp=43559` improved `1976.3 -> 2075.9 t/s` (`+5.0%`, `-1.06 s`); note greedy decode ended at 107 tokens (`mean_acc=4.08`, `32.17 t/s`) vs 146 tokens (`mean_acc=4.39`) due to fp16 K-reduction order shift (`nbatch_K2: 128 -> 256`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.102183`, `mean_lp_diff=0.003423` (`pp=3373.6-3402.9 t/s`, `tg=21.40-22.43 t/s`).
 
+---
+
+## Commit 35: Default `--spec-draft-n-max` to `dflash.block_size` for anchor-first DSpark drafts (`common/speculative.h`, `common/speculative.cpp`, `common/arg.cpp`)
+
+### Problem
+`common_params_speculative_draft::n_max` defaults to `3` (`common/common.h:355`), underusing anchor-first DSpark draft models trained with `dflash.block_size=5` (`+10-15%` single-turn T1 decode vs `n_max=3`). Setting `n_max` inside `common_speculative_impl_draft_dspark` is too late because target/draft contexts already size `n_outputs_max` for backend sampling from `params.speculative.draft.n_max`.
+
+### Changes
+- `common/speculative.h`, `common/speculative.cpp`: added `common_speculative_default_n_max_from_gguf(path)` which reads GGUF metadata (`no_alloc`) and returns `dflash.block_size` for anchor-first DSpark drafts (`general.architecture == "dflash"` and `dflash.sample_from_anchor == true`).
+- `common/arg.cpp`: when `!params.speculative.draft.n_max_set`, applies `common_speculative_default_n_max_from_gguf` before target/draft context creation so explicit `--spec-draft-n-max` overrides continue to work.
+
+### Measurements (RTX 5090, single-turn T1, GPU `dspark_exp_q2k`, `17,164 MiB` cache, `cs=0.45`)
+- `req_32k.json` T1 without `--spec-draft-n-max` (`--spec-draft-p-min 0.55` only): automatically defaulted `n_max` `3 -> 5`, matching explicit `--spec-draft-n-max 5` (`pp=1912.9 t/s`, `tg=40.38 t/s`, `acc=355/466 = 76.2%`, `mean_acc=3.52`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.102183`, `mean_lp_diff=0.003423` (`pp=3386.7 t/s`, `tg=21.33 t/s`).
+
 
 
 
