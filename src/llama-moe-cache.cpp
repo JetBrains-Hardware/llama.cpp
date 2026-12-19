@@ -3437,6 +3437,10 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        static const bool prof_dec = std::getenv("LLAMA_DSV41_PROF_DECODE") != nullptr && std::atoi(std::getenv("LLAMA_DSV41_PROF_DECODE")) != 0;
+        const bool do_prof = prof_dec && n_tokens >= 2 && n_tokens <= 16;
+        const int64_t t_c0 = do_prof ? ggml_time_us() : 0;
+
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
 
@@ -3450,7 +3454,9 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_get_async(backend, l.prefetch_ids, pf_ids.data(), 0, ggml_nbytes(l.prefetch_ids));
         }
 
+        const int64_t t_c1 = do_prof ? ggml_time_us() : 0;
         ggml_backend_synchronize(backend);
+        const int64_t t_c2 = do_prof ? ggml_time_us() : 0;
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -3480,9 +3486,11 @@ struct llama_moe_cache::impl {
                 l.cpu_experts.push_back(f.expert);
             }
         }
+        const int64_t t_c3 = do_prof ? ggml_time_us() : 0;
 
         // GPU-side stream wait (no host stall) on any in-flight async prefetch from layer il-1 before writing/reading slots
         next_pf.wait_on(backend);
+        const int64_t t_c4 = do_prof ? ggml_time_us() : 0;
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -3555,6 +3563,38 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[l.owner], 0, ggml_nbytes(l.slot_map));
+
+        if (do_prof) {
+            const int64_t t_c5 = ggml_time_us();
+            static struct {
+                int64_t calls = 0;
+                double sel_get_ms = 0, sync_ms = 0, lru_ms = 0, pf_wait_ms = 0, up_sub_ms = 0, total_ms = 0;
+                int64_t fills = 0, cpu = 0, hits = 0, dma_def = 0;
+                size_t bytes = 0;
+            } mp;
+            mp.calls++;
+            mp.sel_get_ms += (t_c1 - t_c0) / 1000.0;
+            mp.sync_ms    += (t_c2 - t_c1) / 1000.0;
+            mp.lru_ms     += (t_c3 - t_c2) / 1000.0;
+            mp.pf_wait_ms += (t_c4 - t_c3) / 1000.0;
+            mp.up_sub_ms  += (t_c5 - t_c4) / 1000.0;
+            mp.total_ms   += (t_c5 - t_c0) / 1000.0;
+            mp.fills      += (int64_t) fills.size();
+            mp.cpu        += (int64_t) cpu.size();
+            mp.hits       += (int64_t) n_hit;
+            mp.dma_def    += (dma.count > 0 ? 1 : 0);
+            mp.bytes      += bytes;
+            if (mp.calls % 2000 == 0) {
+                const double inv_step = 40.0 / 2000.0; // per 40-layer verify step
+                LLAMA_LOG_INFO("[PROF_DEC moe_copy] calls=%lld (per 40-layer step) | total=%.2f ms (sel_get=%.2f sync_wait=%.2f lru=%.2f pf_wait=%.2f up_submit=%.2f) | fills=%.1f cpu=%.1f hits=%.1f dma_def=%.1f up=%.0f MiB\n",
+                    (long long) mp.calls,
+                    mp.total_ms*inv_step, mp.sel_get_ms*inv_step, mp.sync_ms*inv_step, mp.lru_ms*inv_step, mp.pf_wait_ms*inv_step, mp.up_sub_ms*inv_step,
+                    mp.fills*inv_step, mp.cpu*inv_step, mp.hits*inv_step, mp.dma_def*inv_step, (mp.bytes/(1024.0*1024.0))*inv_step);
+                mp.sel_get_ms = mp.sync_ms = mp.lru_ms = mp.pf_wait_ms = mp.up_sub_ms = mp.total_ms = 0;
+                mp.fills = mp.cpu = mp.hits = mp.dma_def = 0;
+                mp.bytes = 0;
+            }
+        }
 
         // Plan async next-layer prefetch for il + 1 (if predicted IDs were computed in this layer's router split)
         if (!pf_ids.empty() && il + 1 < (int32_t) layers.size()) {

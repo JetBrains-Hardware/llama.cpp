@@ -2846,26 +2846,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     static const bool prof_pf = getenv("LLAMA_DSV41_PROF_PREFILL") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_PREFILL")) != 0;
+    static const bool prof_dec = getenv("LLAMA_DSV41_PROF_DECODE") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_DECODE")) != 0;
     const bool do_prof = prof_pf && ubatch.n_tokens > 32;
-    const int64_t t_p0 = do_prof ? ggml_time_us() : 0;
-    int64_t t_p_alloc = 0, t_p_inp = 0;
+    const bool do_prof_dec = prof_dec && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 16;
+    const int64_t t_p0 = (do_prof || do_prof_dec) ? ggml_time_us() : 0;
+    int64_t t_p_alloc = 0, t_p_inp = 0, t_p_prep = 0;
 
     // set the input data for the input tensors
     {
-        if (do_prof) {
+        if (do_prof || do_prof_dec) {
             t_p_alloc = ggml_time_us();
         }
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        if (do_prof) {
+        if (do_prof || do_prof_dec) {
             t_p_inp = ggml_time_us();
         }
     }
 
     if (moe_cache) {
         moe_cache->prepare(ubatch.n_tokens);
+    }
+    if (do_prof_dec) {
+        t_p_prep = ggml_time_us();
     }
 
     if (!dsv41_next_engram.tokens.empty()) {
@@ -2886,6 +2891,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_INFO("prof_prefill: n_tok=%u set_inputs=%.1f ms compute=%.1f ms total=%.1f ms (%.1f tok/s)\n",
             ubatch.n_tokens, (t_p_inp - t_p_alloc)/1000.0, (t_p_end - t_p_inp)/1000.0, (t_p_end - t_p0)/1000.0,
             ubatch.n_tokens / ((t_p_end - t_p0)/1e6));
+    }
+    if (do_prof_dec) {
+        const int64_t t_p_gc = ggml_time_us();
+        synchronize();
+        const int64_t t_p_end = ggml_time_us();
+        static struct {
+            int64_t n = 0;
+            double set_inp_ms = 0.0, prep_ms = 0.0, gc_ms = 0.0, tail_sync_ms = 0.0, total_ms = 0.0;
+        } dp;
+        dp.n++;
+        dp.set_inp_ms   += (t_p_inp - t_p_alloc) / 1000.0;
+        dp.prep_ms      += (t_p_prep - t_p_inp) / 1000.0;
+        dp.gc_ms        += (t_p_gc - t_p_prep) / 1000.0;
+        dp.tail_sync_ms += (t_p_end - t_p_gc) / 1000.0;
+        dp.total_ms     += (t_p_end - t_p0) / 1000.0;
+        if (dp.n % 50 == 0) {
+            const double inv = 1.0 / 50.0;
+            LLAMA_LOG_INFO("[PROF_DEC ubatch] n=%lld n_tok=%u | total=%.2f ms (set_inp=%.2f prep=%.2f graph_compute=%.2f tail_sync=%.2f)\n",
+                (long long) dp.n, ubatch.n_tokens,
+                dp.total_ms * inv, dp.set_inp_ms * inv, dp.prep_ms * inv, dp.gc_ms * inv, dp.tail_sync_ms * inv);
+            dp.set_inp_ms = dp.prep_ms = dp.gc_ms = dp.tail_sync_ms = dp.total_ms = 0.0;
+        }
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);

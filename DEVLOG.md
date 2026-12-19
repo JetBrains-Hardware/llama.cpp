@@ -435,6 +435,18 @@ Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1` + `LLAMA_MOE_CACHE_DEVICE=1`, `vram_rec
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `2/64` (`max_lp_diff=3.48`) -> **`exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.002056`**.
 - Note: Device lookup (SM zero-copy PCIe reads) remains slower than host lookup + DMA `cudaMemcpyAsync` on Windows RTX 5090 (`28.69 t/s` vs `35.13 t/s` T2), so `LLAMA_MOE_CACHE_DEVICE=0` stays the recommended default.
 
+---
+
+## Commit 22: Opt-in decode profiler (`LLAMA_DSV41_PROF_DECODE=1`, `GGML_CUDA_PROF_OPS=2`) (`ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `src/llama-{context,graph,moe-cache}.cpp`, `src/models/deepseek41.cpp`)
+
+### Changes
+- `LLAMA_DSV41_PROF_DECODE=1`: Undistorted wall-clock decode profiler printing 50-step averages for `process_ubatch` (`set_inputs`, `graph_compute`, `tail_sync`), `llm_graph_input_dsv41` Engram NVMe gather, `llama_moe_cache::copy()` (`sel_get`, `sync_wait`, `lru`, `up_submit`), `ggml_backend_sched_compute_splits()` (`copy_wt`, `cpu_run`, `gpu_launch`, `copy_inp`, `host_sync`, `pf_inp`), and CUDA graph hit/miss counts.
+- `GGML_CUDA_PROF_OPS=2`: CUDA-event-based per-op and per-node-prefix GPU profiler (zero inter-op `cudaStreamSynchronize`, one event sync per split, configurable via `GGML_CUDA_PROF_OPS_SPLITS` and `GGML_CUDA_PROF_OPS_EVERY`).
+
+### Key Findings (`req_50k.json`, 43.6k ctx, `dspark_exp_q2k` + `-cmoed`)
+- `cpu_share=0.00` regression across 4 windows fits `28.5 ms (CUDA-graphed GPU compute floor) + Upload_MiB / 32.3 GB/s` to within `0.8 ms`: effective fragmented MoE PCIe H2D bandwidth is `32.3 GB/s` (vs `56.8 GB/s` contiguous peak), while CUDA graphs hit `99.4%` (`gpu_launch = 1.6 ms/step`) and Engram NVMe gather is only `0.4-1.2 ms/step`.
+- Top GPU compute ops (`GGML_CUDA_PROF_OPS=2`): `MUL_MAT` 26.0%, `MUL_MAT_ID` 17.6%, `CONCAT+REPEAT` 14.2% (from `raw_k` repeat+concat in `deepseek41.cpp:1117-1120`), `FLASH_ATTN_EXT` 10.4%, `DSV4_HC_*` 8.6%, `TOP_K` 1.8%, `LIGHTNING_INDEXER` 0.9%.
+
 
 
 

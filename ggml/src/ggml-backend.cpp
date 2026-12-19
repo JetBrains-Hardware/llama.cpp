@@ -3347,6 +3347,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    static const bool prof_dec = getenv("LLAMA_DSV41_PROF_DECODE") != NULL && atoi(getenv("LLAMA_DSV41_PROF_DECODE")) != 0;
+    const bool do_prof = prof_dec && sched->n_splits >= 40 && sched->n_backends >= 2;
+    const int64_t t_s0 = do_prof ? ggml_time_us() : 0;
+    double step_inter_sync = 0, step_copy_inp = 0, step_host_sync = 0, step_pf_inp = 0, step_copy_wt = 0;
+    double step_gpu_launch = 0, step_cpu_run = 0, step_ev_rec = 0;
+    int step_n_gpu = 0, step_n_cpu = 0;
+
     int prev_backend_id = -1;
 
     for (int b = 0; b < sched->n_backends; b++) {
@@ -3374,6 +3381,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
+        const int64_t t0 = do_prof ? ggml_time_us() : 0;
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
@@ -3381,17 +3389,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
         }
+        const int64_t t1 = do_prof ? ggml_time_us() : 0;
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         const bool host_read_pending = ggml_backend_sched_copy_split_inputs(sched, split);
+        const int64_t t2 = do_prof ? ggml_time_us() : 0;
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }
+        const int64_t t3 = do_prof ? ggml_time_us() : 0;
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        const int64_t t4 = do_prof ? ggml_time_us() : 0;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
@@ -3401,6 +3413,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
+        const int64_t t5 = do_prof ? ggml_time_us() : 0;
 
         const bool pf_split = sched->pf_active && split->pf_ordinal >= 0;
         const int  pf_slot  = pf_split ? split->pf_ordinal % sched->pf_depth : -1;
@@ -3454,6 +3467,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 j0 = j1;
             }
         }
+        const int64_t t6 = do_prof ? ggml_time_us() : 0;
 
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -3491,8 +3505,55 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             sched->pf[split_backend_id].consumed++;
             ggml_backend_sched_prefetch_issue(sched);
         }
+        const int64_t t7 = do_prof ? ggml_time_us() : 0;
+
+        if (do_prof) {
+            step_inter_sync += (t1 - t0) / 1000.0;
+            step_copy_inp   += (t2 - t1) / 1000.0;
+            step_host_sync  += (t3 - t2) / 1000.0;
+            step_pf_inp     += (t4 - t3) / 1000.0;
+            step_copy_wt    += (t5 - t4) / 1000.0;
+            if (split_backend_id == sched->n_backends - 1) {
+                step_cpu_run += (t6 - t5) / 1000.0;
+                step_n_cpu++;
+            } else {
+                step_gpu_launch += (t6 - t5) / 1000.0;
+                step_n_gpu++;
+            }
+            step_ev_rec += (t7 - t6) / 1000.0;
+        }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (do_prof) {
+        const double total_ms = (ggml_time_us() - t_s0) / 1000.0;
+        if (total_ms < 400.0) { // exclude prefill ubatches
+            static struct {
+                int64_t n = 0;
+                double total = 0, inter_sync = 0, copy_inp = 0, host_sync = 0, pf_inp = 0, copy_wt = 0;
+                double gpu_launch = 0, cpu_run = 0, ev_rec = 0;
+            } sp;
+            sp.n++;
+            sp.total      += total_ms;
+            sp.inter_sync += step_inter_sync;
+            sp.copy_inp   += step_copy_inp;
+            sp.host_sync  += step_host_sync;
+            sp.pf_inp     += step_pf_inp;
+            sp.copy_wt    += step_copy_wt;
+            sp.gpu_launch += step_gpu_launch;
+            sp.cpu_run    += step_cpu_run;
+            sp.ev_rec     += step_ev_rec;
+            if (sp.n % 50 == 0) {
+                const double inv = 1.0 / 50.0;
+                GGML_LOG_INFO("[PROF_DEC sched] n=%lld splits=%d (gpu=%d cpu=%d) | total=%.2f ms | copy_wt=%.2f cpu_run=%.2f gpu_launch=%.2f copy_inp=%.2f host_sync=%.2f inter_sync=%.2f pf_inp=%.2f ev=%.2f\n",
+                    (long long) sp.n, sched->n_splits, step_n_gpu, step_n_cpu,
+                    sp.total*inv, sp.copy_wt*inv, sp.cpu_run*inv, sp.gpu_launch*inv,
+                    sp.copy_inp*inv, sp.host_sync*inv, sp.inter_sync*inv, sp.pf_inp*inv, sp.ev_rec*inv);
+                sp.total = sp.inter_sync = sp.copy_inp = sp.host_sync = sp.pf_inp = sp.copy_wt = 0;
+                sp.gpu_launch = sp.cpu_run = sp.ev_rec = 0;
+            }
+        }
     }
 
     return GGML_STATUS_SUCCESS;

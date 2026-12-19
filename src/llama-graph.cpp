@@ -2061,6 +2061,31 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
         }
     }
 
+    static const bool prof_dec = getenv("LLAMA_DSV41_PROF_DECODE") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_DECODE")) != 0;
+    if (prof_dec && ubatch->n_tokens >= 2 && ubatch->n_tokens <= 16) {
+        static int64_t dec_n = 0;
+        static std::map<std::string, double> dec_ms;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const int64_t t0 = ggml_time_us();
+            inputs[i]->set_input(ubatch);
+            dec_ms[typeid(*inputs[i]).name()] += (ggml_time_us() - t0) / 1000.0;
+        }
+        dec_n++;
+        if (dec_n % 50 == 0) {
+            std::string s;
+            char buf[256];
+            for (const auto & kv : dec_ms) {
+                if (kv.second / 50.0 >= 0.01) {
+                    snprintf(buf, sizeof(buf), " %s=%.3f", kv.first.c_str(), kv.second / 50.0);
+                    s += buf;
+                }
+            }
+            LLAMA_LOG_INFO("[PROF_DEC set_inputs] n=%lld ms/step:%s\n", (long long) dec_n, s.c_str());
+            dec_ms.clear();
+        }
+        return;
+    }
+
     if (!prof_pf || ubatch->n_tokens <= 32) {
         for (auto & input : inputs) {
             input->set_input(ubatch);

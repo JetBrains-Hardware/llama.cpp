@@ -501,8 +501,10 @@ private:
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
     if (!engram_ids.empty()) {
         static const bool prof_pf = getenv("LLAMA_DSV41_PROF_PREFILL") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_PREFILL")) != 0;
+        static const bool prof_dec = getenv("LLAMA_DSV41_PROF_DECODE") != nullptr && atoi(getenv("LLAMA_DSV41_PROF_DECODE")) != 0;
         const bool do_prof = prof_pf && ubatch->n_tokens > 32;
-        const int64_t t0 = do_prof ? ggml_time_us() : 0;
+        const bool do_prof_dec = prof_dec && ubatch->n_tokens >= 2 && ubatch->n_tokens <= 16;
+        const int64_t t0 = (do_prof || do_prof_dec) ? ggml_time_us() : 0;
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
         mctx->get_raw()->get_prev_tokens(*ubatch, model.hparams.ple_ngram_size - 1, prev);
@@ -540,23 +542,23 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                 model.engram_hash((int) e, *ubatch, prev, ids[e]);
                 all.insert(all.end(), ids[e].begin(), ids[e].end());
             }
-            const int64_t t1 = do_prof ? ggml_time_us() : 0;
+            const int64_t t1 = (do_prof || do_prof_dec) ? ggml_time_us() : 0;
             if (model.can_prefetch.count(model.per_layer_tok_embd)) {
                 llama_prefetch_rows(model.per_layer_tok_embd, all.data(), all.size());
             }
-            const int64_t t2 = do_prof ? ggml_time_us() : 0;
+            const int64_t t2 = (do_prof || do_prof_dec) ? ggml_time_us() : 0;
             double gather_ms = 0.0, upload_ms = 0.0;
             std::vector<float> rows;
             for (size_t e = 0; e < engram_ids.size(); ++e) {
                 if (engram_ids[e]->buffer) {
                     if (engram_tab[e]) {
                         // host gather: same rows and conversion as the CPU GET_ROWS
-                        const int64_t tg0 = do_prof ? ggml_time_us() : 0;
+                        const int64_t tg0 = (do_prof || do_prof_dec) ? ggml_time_us() : 0;
                         rows.resize(ids[e].size()*engram_tab[e]->ne[0]);
                         llm_graph_host_get_rows(engram_tab[e], ids[e].data(), (int64_t) ids[e].size(), rows.data());
-                        const int64_t tg1 = do_prof ? ggml_time_us() : 0;
+                        const int64_t tg1 = (do_prof || do_prof_dec) ? ggml_time_us() : 0;
                         ggml_backend_tensor_set(engram_ids[e], rows.data(), 0, rows.size()*sizeof(float));
-                        if (do_prof) {
+                        if (do_prof || do_prof_dec) {
                             const int64_t tg2 = ggml_time_us();
                             gather_ms += (tg1 - tg0)/1000.0;
                             upload_ms += (tg2 - tg1)/1000.0;
@@ -569,6 +571,24 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             if (do_prof) {
                 LLAMA_LOG_INFO("    engram(n=%u, ids=%zu, bg_hit=0): hash=%.1f ms prefetch=%.1f ms gather=%.1f ms upload=%.1f ms\n",
                     ubatch->n_tokens, all.size(), (t1 - t0)/1000.0, (t2 - t1)/1000.0, gather_ms, upload_ms);
+            }
+            if (do_prof_dec) {
+                static struct {
+                    int64_t n = 0;
+                    double hash_ms = 0, pf_ms = 0, gather_ms = 0, up_ms = 0, total_ms = 0;
+                } ep;
+                ep.n++;
+                ep.hash_ms   += (t1 - t0) / 1000.0;
+                ep.pf_ms     += (t2 - t1) / 1000.0;
+                ep.gather_ms += gather_ms;
+                ep.up_ms     += upload_ms;
+                ep.total_ms  += (ggml_time_us() - t0) / 1000.0;
+                if (ep.n % 50 == 0) {
+                    const double inv = 1.0 / 50.0;
+                    LLAMA_LOG_INFO("[PROF_DEC engram] n=%lld bg_hit=0 | total=%.3f ms (hash=%.3f prefetch=%.3f gather=%.3f upload=%.3f)\n",
+                        (long long) ep.n, ep.total_ms*inv, ep.hash_ms*inv, ep.pf_ms*inv, ep.gather_ms*inv, ep.up_ms*inv);
+                    ep.hash_ms = ep.pf_ms = ep.gather_ms = ep.up_ms = ep.total_ms = 0.0;
+                }
             }
         }
     }
