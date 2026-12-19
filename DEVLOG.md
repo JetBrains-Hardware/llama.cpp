@@ -536,6 +536,12 @@ In `src/models/deepseek41.cpp:1102-1120`, sparse gathered attention repeated `ra
 
 - Recorded Commits 25-28 (`33.04-33.05 t/s` T1, `39.05 t/s` peak T2 / `64.69 ms/step` verify, `21.55 t/s` 1-tok, `-66 MiB` VRAM, `64/64` parity), post-Commit-28 bottleneck profile (`copy_wt=24.15 ms`, `cpu_run=36.24 ms` @ `~52.7 GB/s` DDR5), and next-session focus on why `dspark` speculative drafting yields only `~1.6-1.7x` net speedup despite `3.02-3.54` mean accepted tokens.
 
+---
+
+## Commit 30: Add single-turn (no repeated T2) benchmarking rule to `AGENTS.md` (`AGENTS.md`)
+
+- Added rule to `AGENTS.md` prohibiting optimization/focus on repeated-request Turn 2 (T2) benchmarks, requiring evaluation on realistic single-turn / first-turn decode instead.
+
 
 
 
