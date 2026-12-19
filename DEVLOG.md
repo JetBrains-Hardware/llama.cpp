@@ -681,6 +681,18 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
 
 - Recorded Commit 39 (`7c6cf678c`, split-K/float4 F32 `mmvf` + `sm_120` `mmq-few` crossover: `43.00 t/s` on `req_32k.json` T1, `64/64` parity) and Priority #3 (`dspark_exp_iq2xxs.gguf` `4,059 MiB` + `18,418 MiB` MoE cache: `44.92 - 45.09 t/s` on `req_32k.json` T1, `acc=81.7%`, `mean_acc=3.70`), and added next-session handoff for full decode VRAM breakdown, per-stage timing, hardware roofline limits (GPU compute, HBM3e VRAM read, PCIe H2D, DDR5), and Belady-optimal clairvoyant cache limit.
 
+---
+
+## Commit 41: Add single-turn T1 decode roofline, VRAM breakdown, and Belady ideal-cache analysis (`ROOFLINE-decode.md`)
+
+- **Problem:** Needed a verified, end-to-end accounting of decode VRAM (`32,606 MiB`), per-stage timing, RTX 5090 / PCIe / DDR5 hardware roofline limits, and Belady's MIN offline cache ceiling on realistic single-turn T1 decode (`req_32k.json` T1 and `req_50k.json` T1) for the winning `dspark_exp_iq2xxs.gguf` + `--moe-cache-mib 18450` (`cs=0.45`) configuration.
+- **Changes:** Added `ROOFLINE-decode.md` with:
+  1. Complete `32,606 MiB` decode VRAM accounting (explicit `llama.cpp` buffers `30,545.74 MiB`, CUDA/cuBLAS `956.26 MiB`, CUDA graph pool `172.00 MiB`, WDDM/DWM `418.00 MiB`, free `514.00 MiB`).
+  2. Undistorted `LLAMA_DSV41_PROF_DECODE=1` wall-clock breakdown and normalized `GGML_CUDA_PROF_OPS=2` per-stage GPU kernel timings on `req_32k.json` T1 (`44.92 - 45.09 t/s`) and `req_50k.json` T1 (`29.65 t/s`).
+  3. Per-stage GPU compute (`0.19 ms/step` total floor), GDDR7 (`1,792 GB/s`), WDDM PCIe H2D (`41.0 GB/s`), and joint 2-channel DDR5 (`67 - 70 GB/s`) roofline limits.
+  4. Exact `LLAMA_MOE_CACHE_TRACE` Belady's MIN simulation at 1,842 slots (`11.99%` of 15,360 experts): `82.03%` hit rate vs `70.61%` live CRF-LRFU (`-39.0%` misses, `68.9 - 77.1 t/s` engine ceiling) on `req_32k` T1, and `68.63%` vs `56.67%` (`91.0%` compulsory cold-start misses) on `req_50k` T1.
+- **Parity:** Docs-only commit; no code modified (`64/64` parity unchanged from `7c6cf678c`).
+
 
 
 
