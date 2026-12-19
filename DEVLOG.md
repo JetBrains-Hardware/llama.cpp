@@ -542,6 +542,13 @@ In `src/models/deepseek41.cpp:1102-1120`, sparse gathered attention repeated `ra
 
 - Added rule to `AGENTS.md` prohibiting optimization/focus on repeated-request Turn 2 (T2) benchmarks, requiring evaluation on realistic single-turn / first-turn decode instead.
 
+---
+
+## Commit 31: Record single-turn `dspark` scaling and 100% VRAM hit-rate diagnostic (`PASSDOWN-decode.md`)
+
+- Recorded realistic single-turn (T1-only) `dspark` scaling across `k=1..6` on `req_50k.json` (`24.77 t/s` no-draft -> `30.21 t/s` old `-cmoed n=3` -> `36.80 t/s` GPU `dspark n=5 p_min=0.55`) and `req_32k.json` (`29.85 -> 39.50 -> 40.79 t/s`).
+- Recorded 100% VRAM hit-rate floor diagnostic (`LLAMA_MOE_FORCE_HIT=1`, `0` misses): `k=1 cs=0.0` takes `16.12 ms/step` (~38-42% HBM3e), `k=1 cs=0.45` takes `20.38 ms/step`, `k=6 cs=0.45` doubles to `32.92 ms/step` (`FLASH_ATTN_EXT` 3x `2.00 -> 6.02 ms`, `MUL_MAT_ID` `4.49 -> 8.81 ms` with 80 `ffn_moe_down` ops/step, empty CPU-split overhead `+7.25 ms/step`).
+
 
 
 

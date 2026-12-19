@@ -41,16 +41,40 @@
 - Decode compute buffer VRAM dropped `154.33 -> 88.33 MiB` (`-66 MiB` freed).
 - Commit E (150 GiB `[gate|up|down]` RAM repack) was intentionally skipped: at `cs=0.45`, PCIe H2D is 100% hidden behind `cpu_run`, so repacking would save `0 ms/step`.
 
-## Next Session Focus: Why Does `dspark` Speculative Drafting Give So Little Net Speedup?
-Observed numbers right now on `req_50k.json`:
-- **No drafter (1-token decode, `tg=64` @ 41.6k ctx):** `21.55 t/s` (`46.4 ms/tok`, `17.5 GiB` cache; likely `~23-24 t/s` / `~42 ms/tok` with `22.2 GiB` cache when `dspark`'s `650 MiB` VRAM is given back to the MoE cache!).
-- **With `dspark_exp_q2k` (`-cmoed`, `21.5 GiB` cache):** `37.47-39.05 t/s` (`25.6-26.6 ms/tok`), `mean_acc_len = 3.02-3.54`, `acc rate/pos = (0.893, 0.717, 0.590)`.
-- **Net speedup from `dspark` is only `~1.6-1.7x` despite `3.02-3.54` mean accepted tokens per step!**
+## Single-Turn `dspark` Diagnosis & 100% VRAM Hit-Rate Floor (Post-Commit 30, No T2)
 
-Concrete hypotheses to investigate & quantify next session:
-1. **Verify-step miss blowup (`n_tokens = 1` vs `4/5`):** With `n_expert=384, n_expert_used=6`, how many distinct missing experts per layer are activated for `n_tokens = 1` vs `2, 3, 4, 5, 6, 8`? At `n_tokens=4` (`n_draft=3`), `~185-200` missing experts/step (`~1,821 MiB` DDR5) take `36.2 ms` of `cpu_run`, whereas at `n_tokens=1`, far fewer distinct experts miss per step (smaller union of top-6 across tokens)!
-2. **Draft length (`--draft-max` / `--draft-min` / `--draft-p-min`):** Currently `dspark` only drafts `3` tokens (`#gen tokens = 490 / 164 = 3.0`), yet pos 2 still has `59-76%` acceptance! Check `--draft-max 4, 5, 6, 8` and `p_min` tuning (and whether `dspark` supports >3 draft tokens or is hardcoded/capped).
-3. **Draft overhead (`8.9 ms/step`) + VRAM tax (`650 MiB` = ~67 MoE cache slots) + acceptance quality:**
-   - Profile `dspark` itself (`common_specu` + `dspark_exp_q2k` vs `dspark_q8` vs GPU-resident draft vs `--draft-max`).
-   - Compare exact no-drafter baseline (`req_50k.json` T1+T2 with `22,200 MiB` MoE cache, no `-md`) against `dspark` to measure the **exact** net speedup ratio and break down where every millisecond of the `3.1x -> 1.6x` efficiency loss goes (`verify_ms(k) / verify_ms(1)`, `draft_ms(k)`, `hit_rate(k)`, `vram_tax`).
-4. **Alternative / complementary drafters or optimizations:** Check prompt lookup / suffix / n-gram drafting, `dspark` draft-time optimization (e.g., overlapping draft with target or reducing `8.9 ms/step`), and optimal `n_draft` + `cpu_share` jointly.
+All measurements below are realistic **single-turn / first-turn (T1) only** (per `AGENTS.md`, no repeated T2).
+
+### 1. Real Single-Turn `dspark` Scaling (`req_50k.json` T1 @ 43.6k ctx, `cs=0.45`)
+- **No-drafter (`22,143 MiB` cache, `k=1`):** `24.77 t/s` (`40.37 ms/tok`), `hit=74.5%`, `61.2` misses/step (`392 MiB/step` PCIe).
+- **Verify batch size scaling (`-cmoed`, `21,458 MiB` cache, `p_min=0`):**
+  - `k=2 (n_max=1)`: `28.80 t/s`, `mean_acc=1.88`, `121.5` misses/step (`1.99x`), `draft=7.40 ms`, `verify=58.0 ms`
+  - `k=3 (n_max=2)`: `30.40 t/s`, `mean_acc=2.80`, `178.4` misses/step (`2.92x`), `draft=11.82 ms`, `verify=80.3 ms`
+  - `k=4 (n_max=3)`: `30.21 t/s`, `mean_acc=3.20`, `231.0` misses/step (`3.77x`), `draft=12.96 ms`, `verify=93.0 ms`
+  - `k=5 (n_max=4)`: `31.93 t/s`, `mean_acc=4.03`, `293.9` misses/step (`4.80x`), `draft=17.45 ms`, `verify=108.7 ms`
+  - `k=6 (n_max=5)`: `33.24 t/s`, `mean_acc=4.68`, `333.3` misses/step (`5.45x`), `draft=19.02 ms`, `verify=121.7 ms`
+- **Loss breakdown:**
+  1. Distinct missing experts scale `~0.92 * k` (`verify_ms(k) ~= 24 ms + 16.5 ms * k`): cold tail experts barely overlap across tokens, so every rejected draft token wastes `~16.5 ms` of DDR5 bandwidth.
+  2. `-cmoed` runs `dspark`'s 3 MoE layers (`4.25 GiB` Q2_K) on CPU mmap (`12.9-19.0 ms/step` draft, plus ~3.8s prefill overhead on `req_32k.json`).
+  3. Global defaults (`common/common.h:355`) left `n_max=3` and `p_min=0.0`, underusing `dspark`'s trained `block_size=5` and `has_confidence_head=true`.
+- **Best single-turn config so far (GPU-resident `dspark_exp_q2k`, `17,164 MiB` cache, `--spec-draft-n-max 5 --spec-draft-p-min 0.55`):**
+  - `req_50k.json` T1 (146 tok): **`36.80 t/s`** (`27.18 ms/tok`, `acc=86.2%`, `mean_acc=4.39`, `draft=1.93 ms/step`, **`+21.8%`** vs old `n_max=3 -cmoed`, **`1.49x`** vs no-draft).
+  - `req_32k.json` T1 (512 tok @ 28.5k ctx): **`40.79 t/s`** (`24.52 ms/tok`, `acc=78.4%`, `mean_acc=3.64`, `draft=1.83 ms/step`, `pp=1864 t/s`) vs `39.50 t/s` (`pp=1494 t/s`) old `-cmoed n_max=3` and `29.85 t/s` no-draft (`21,889 MiB`).
+
+### 2. 100% VRAM Hit-Rate Floor Diagnostic (`LLAMA_MOE_FORCE_HIT=1`, `0` misses, `0` PCIe, `0` CPU experts)
+- Wall-clock step (`LLAMA_DSV41_PROF_DECODE=1`, CUDA graphs ON, `req_50k.json` 43.6k ctx):
+  - `k=1, cs=0.00` (41 splits): **`16.12 ms/step`** (`56.7 t/s`, `copy_wt=15.75`, `gpu_launch=0.21`, `copy_inp=0.16`) -> only ~38-42% of RTX 5090 `1,792 GB/s` HBM3e (`~10.9 GB` read should be `~7.3 ms`).
+  - `k=1, cs=0.45` (121 splits): **`20.38 ms/step`** (`+4.26 ms`: `copy_wt=17.14`, `cpu_run=1.53`, `gpu_launch=0.84`, `copy_inp=0.50`).
+  - `k=2, cs=0.45`: **`22.15 ms/step`** (`copy_wt=18.39`, `cpu_run=2.04`).
+  - `k=4, cs=0.45`: **`27.43 ms/step`** (`copy_wt=21.79`, `cpu_run=3.35`).
+  - `k=6, cs=0.45`: **`32.92 ms/step`** (**2.04x** `k=1`! `copy_wt=25.09`, `cpu_run=4.54`, `gpu_launch=1.86`, `copy_inp=1.06`).
+- Per-op CUDA profile (`GGML_CUDA_PROF_OPS=2`, `cs=0.00`, 100% VRAM hit, `k=1` vs `k=6`):
+  - `MUL_MAT`: `9.07 -> 11.64 ms/step` (dense 7.36 GiB only hitting ~42% HBM3e).
+  - `MUL_MAT_ID`: `4.49 -> 8.81 ms/step` (`ffn_moe_down` runs `80` times/step = 2 per layer!).
+  - **`FLASH_ATTN_EXT`: `2.00 -> 6.02 ms/step` (3.0x blowup at `k=6`!).**
+  - Glue ops (`ADD + CONCAT + CONT + GET_ROWS`): `4.70 -> 7.04 ms/step` (`ADD:ffn_moe_down_merged` `0.36 -> 1.28 ms`, `CONT` `1.66 ms` across 197 ops/step).
+  - Empty CPU-split overhead at `cs=0.45`: `+7.25 ms/step` at `k=6` (`cpu_run=4.54`, `copy_inp=1.06`, `gpu_launch=+1.65`) even with 0 CPU experts.
+- **Immediate Next Investigations:**
+  - **(A)** Why `FLASH_ATTN_EXT` triples (`2.00 -> 6.02 ms`) at `k=6`, and why `MUL_MAT_ID:ffn_moe_down` runs `80` times/step (with `ADD:ffn_moe_down_merged` `1.28 ms`).
+  - **(B)** Why `cpu_run` burns `4.54 ms` at `k=6` when `0` CPU experts are routed.
+  - **(C)** Why `k=1` dense `MUL_MAT` only gets ~42% of HBM3e bandwidth.
