@@ -307,6 +307,27 @@ Provide a zero-overhead-when-disabled per-op CUDA timing breakdown across non-gr
 - In `ggml/src/ggml-cuda/ggml-cuda.cu`, gated on `GGML_CUDA_PROF_OPS=1` (and `!use_cuda_graph && !is_concurrent_event_active`), synchronize around each non-noop op, accumulate per-`ggml_op` GPU time + inter-split wall time, and print the top 12 ops at each ubatch boundary (`> 100 ms` gap).
 - Verified 1-ubatch breakdown at ~176k context (pre-Commit 12/13): `LIGHTNING_INDEXER` 31.5% (`1,413 ms`), `MUL_MAT_ID` 17.4% (`783 ms`), `FLASH_ATTN_EXT` 17.2% (`772 ms`), `CONCAT` 10.1% (`456 ms`), `MUL_MAT` 9.7% (`435 ms`), `TOP_K` 4.1% (`184 ms`).
 
+---
+
+## Commit 15: Wire `ggml_flash_attn_ext_rows` (`kv_rows`) into DeepSeek-V4.1 compressed attention (`ggml`, `src/llama-context.cpp`, `src/models/deepseek41.cpp`)
+
+### Problem
+Even after `ggml_top_k_mask_range_prefix` (Commit 12), the 38 compressed attention layers in DeepSeek-V4.1 still materialized dense `[n_raw + n_comp, nc]` F16 masks (up to 512 MiB per chunk, ~8.2 GB/layer at 440k) and ran `flash_attn_mask_to_sparse_indices` scanning all ~250k columns per query, then dispatched `use_sparse` with `ncols1=1, ncols2=8` (`ncols=8`, low K/V arithmetic intensity).
+
+### Changes
+- Added internal CUDA op `ggml_internal_top_k_rows_range` (`ggml/src/ggml-cuda/top-k-mask.{cuh,cu}`, `ggml/src/ggml-cuda/internal-ops.cu`) that builds compact per-group `kv_rows` (`I32 [n_res, n_grp]`) and `kq_mask` (`F16 [n_res, n_grp * n_group]`) for DeepSeek-V4.1's `[raw_k (SWA) | comp_k (top-512 gated by I32 [lo, hi) range)]` layout using an in-SMEM bitonic sort + deduplication (`<= 16 KiB` SMEM, zero auxiliary global memory).
+- Enabled `cparams.auto_fkvr` for `LLM_ARCH_DEEPSEEK41` (`n_seq_max == 1`) in `src/llama-context.cpp`.
+- Wired `ggml_flash_attn_ext_rows` via `build_attn_mha(..., kv_rows, ...)` in `src/models/deepseek41.cpp` (`src/models/models.h`), caching `(kv_rows, kq_mask)` per `topk_src` across layers sharing the same indexer (default `n_group=8` -> `ncols1=8, ncols2=8` full 64-column MMA tile; configurable via `LLAMA_DSV41_KV_ROWS_GROUP`, kill switch `LLAMA_DSV41_KV_ROWS=0`).
+
+### Parity & Measurements
+- **Parity (`req_50k.json`, 41,565 tok, `-c 65536 -ub 16384`, greedy 64 tok, `n_group=8`):**
+  - **`3,232.0 tok/s`** (`12.86 s`, up from `3,003.3 tok/s` / `13.84 s`) | `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.052109`, `mean_lp_diff=0.002033`.
+- **512k context prefill (`441,521` tokens, `-c 524288 -b 65536 -ub 16384`, `--ctx-checkpoints 0`):**
+  - `n_group` sweep: `n_group=1` -> `195.56 s (2,257.7 tok/s)`; `n_group=4` -> `152.20 s (2,900.9 tok/s)`; **`n_group=8` -> `150.76 s (2,928.6 tok/s)`**.
+  - Overall 441,521 tok: `167.10 s (2,642.2 tok/s)` -> **`150.76 s (2,928.6 tok/s)`** (**-16.34 s / +10.8%**, **2.73x faster** than the `411.9 s` baseline!).
+  - 416k ubatch `compute`: `6,944 ms (2,320 tok/s)` -> **`6,058 ms (2,657 tok/s)`** (**-886 ms/ubatch**).
+
+
 
 
 

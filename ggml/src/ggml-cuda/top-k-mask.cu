@@ -664,3 +664,234 @@ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             GGML_ABORT("unsupported type");
     }
 }
+
+// Build compact per-group K/V row lists (I32) or per-row masks over those lists (F16) for DeepSeek-V4.1's
+// [raw_k (SWA window) | comp_k (top-k compressed rows gated by I32 [lo, hi) range)] layout.
+// Uses O(n_group * k_sel) shared memory (bitonic sort + deduplication) and zero auxiliary global memory.
+template <typename T, int block_size>
+static __global__ void top_k_rows_range_kernel(
+        const int32_t * __restrict__ top_k,
+        const int32_t * __restrict__ cm,
+        const half    * __restrict__ raw_mask,
+        T             * __restrict__ dst,
+        const int64_t n_res, const int64_t ne1, const int64_t n_raw, const int32_t n_comp,
+        const int n_group, const int k_sel, const int M_pad,
+        const int64_t sd1, const int64_t sk0, const int64_t sk1, const int64_t sc1, const int64_t sr1) {
+    ggml_cuda_pdl_lc();
+
+    const int64_t g = blockIdx.x;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int n_warps   = block_size / warp_size;
+    __shared__ int     warp_count[n_warps];
+    __shared__ int32_t s_lo[32];
+    __shared__ int32_t s_hi[32];
+    extern __shared__ uint32_t smem_keys[];
+
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+
+    auto emit = [&](const int64_t e, const int32_t c, const uint32_t rows) {
+        if (e < n_res) {
+            if constexpr (std::is_same_v<T, int32_t>) {
+                dst[g * sd1 + e] = c;
+            } else {
+                for (int j = 0; j < n_group; ++j) {
+                    dst[(g * n_group + j) * sd1 + e] = ggml_cuda_cast<T>(c >= 0 && ((rows >> j) & 1u) ? 0.0f : -INFINITY);
+                }
+            }
+        }
+    };
+
+    ggml_cuda_pdl_sync();
+
+    // 1. Compact live raw SWA columns [0, n_raw) in ascending order.
+    int64_t n_listed = 0;
+    for (int64_t c0 = 0; c0 < n_raw; c0 += block_size) {
+        const int64_t c = c0 + threadIdx.x;
+        uint32_t rows = 0;
+        if (c < n_raw) {
+            for (int j = 0; j < n_group; ++j) {
+                const int64_t i1 = g * n_group + j;
+                if (i1 < ne1 && __half2float(raw_mask[i1 * sr1 + c]) > -INFINITY) {
+                    rows |= (1u << j);
+                }
+            }
+        }
+
+        const ggml_cuda_thread_mask_t ballot = ggml_cuda_ballot(rows != 0);
+        if (lane == 0) {
+            warp_count[warp] = ggml_cuda_popc(ballot);
+        }
+        __syncthreads();
+        int before = 0;
+        int total  = 0;
+        for (int w = 0; w < n_warps; ++w) {
+            before += w < warp ? warp_count[w] : 0;
+            total  += warp_count[w];
+        }
+        __syncthreads();
+
+        if (rows != 0) {
+            const int64_t e = n_listed + before + ggml_cuda_popc(ballot & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+            emit(e, (int32_t) c, rows);
+        }
+        n_listed += total;
+    }
+
+    // 2. Load group's [lo, hi) bounds and compressed top-k picks into shared memory, packing (p << 5) | j.
+    if (threadIdx.x < n_group) {
+        const int64_t i1 = g * n_group + threadIdx.x;
+        if (i1 < ne1) {
+            s_lo[threadIdx.x] = cm[i1 * sc1 + 0];
+            s_hi[threadIdx.x] = cm[i1 * sc1 + 1];
+        } else {
+            s_lo[threadIdx.x] = 0;
+            s_hi[threadIdx.x] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int M = n_group * k_sel;
+    for (int idx = threadIdx.x; idx < M_pad; idx += block_size) {
+        uint32_t key = 0xFFFFFFFFu;
+        if (idx < M) {
+            const int     j  = idx / k_sel;
+            const int     k  = idx % k_sel;
+            const int64_t i1 = g * n_group + j;
+            if (i1 < ne1) {
+                const int32_t p = top_k[i1 * sk1 + k * sk0];
+                if (p >= 0 && p < n_comp && p >= s_lo[j] && p < s_hi[j]) {
+                    key = ((uint32_t) p << 5) | (uint32_t) j;
+                }
+            }
+        }
+        smem_keys[idx] = key;
+    }
+    __syncthreads();
+
+    // 3. Bitonic sort smem_keys[0 .. M_pad - 1] ascending (dead 0xFFFFFFFFu keys move to the end).
+    for (int size = 2; size <= M_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int t = threadIdx.x; t < (M_pad >> 1); t += block_size) {
+                const int      i   = ((t & ~(stride - 1)) << 1) | (t & (stride - 1));
+                const int      ixj = i | stride;
+                const bool     asc = (i & size) == 0;
+                const uint32_t a   = smem_keys[i];
+                const uint32_t b   = smem_keys[ixj];
+                if ((a > b) == asc) {
+                    smem_keys[i]   = b;
+                    smem_keys[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 4. Deduplicate sorted live compressed picks and emit at row index n_raw + p.
+    for (int i0 = 0; i0 < M; i0 += block_size) {
+        if (smem_keys[i0] == 0xFFFFFFFFu) {
+            break;
+        }
+        const int      idx     = i0 + threadIdx.x;
+        const uint32_t key     = idx < M ? smem_keys[idx] : 0xFFFFFFFFu;
+        bool           is_uniq = false;
+        int32_t        p       = -1;
+        uint32_t       rows    = 0;
+
+        if (key != 0xFFFFFFFFu) {
+            p = (int32_t) (key >> 5);
+            if (idx == 0 || (int32_t) (smem_keys[idx - 1] >> 5) != p) {
+                is_uniq = true;
+                rows = 1u << (key & 31u);
+                for (int k = idx + 1; k < M; ++k) {
+                    const uint32_t nk = smem_keys[k];
+                    if (nk == 0xFFFFFFFFu || (int32_t) (nk >> 5) != p) {
+                        break;
+                    }
+                    rows |= (1u << (nk & 31u));
+                }
+            }
+        }
+
+        const ggml_cuda_thread_mask_t ballot = ggml_cuda_ballot(is_uniq);
+        if (lane == 0) {
+            warp_count[warp] = ggml_cuda_popc(ballot);
+        }
+        __syncthreads();
+        int before = 0;
+        int total  = 0;
+        for (int w = 0; w < n_warps; ++w) {
+            before += w < warp ? warp_count[w] : 0;
+            total  += warp_count[w];
+        }
+        __syncthreads();
+
+        if (is_uniq) {
+            const int64_t e = n_listed + before + ggml_cuda_popc(ballot & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+            emit(e, (int32_t) (n_raw + p), rows);
+        }
+        n_listed += total;
+    }
+
+    // 5. Pad remaining entries up to n_res with -1 / -inf.
+    for (int64_t e = n_listed + threadIdx.x; e < n_res; e += block_size) {
+        emit(e, -1, 0);
+    }
+}
+
+template <typename T>
+static void top_k_rows_range_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k    = dst->src[0];
+    const ggml_tensor * cm       = dst->src[1];
+    const ggml_tensor * raw_mask = dst->src[2];
+
+    const int32_t n_comp  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int     n_group = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t n_res   = dst->ne[0];
+    const int64_t ne1     = top_k->ne[1];
+    const int64_t n_raw   = raw_mask->ne[0];
+    const int     k_sel   = (int) top_k->ne[0];
+    const int64_t n_grp   = (ne1 + n_group - 1) / n_group;
+
+    int M_pad = 2;
+    while (M_pad < n_group * k_sel) {
+        M_pad <<= 1;
+    }
+
+    GGML_ASSERT(dst->nb[0] == sizeof(T));
+    GGML_ASSERT(n_grp <= INT_MAX && M_pad <= 4096);
+
+    const size_t si = sizeof(int32_t);
+    const size_t sh = sizeof(half);
+
+    constexpr int block_size = CUDA_TOP_K_MASK_BLOCK_SIZE;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims((unsigned int) n_grp, 1, 1);
+    const size_t smem = (size_t) M_pad * sizeof(uint32_t);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
+
+    ggml_cuda_kernel_launch(top_k_rows_range_kernel<T, block_size>, launch_params,
+            (const int32_t *) top_k->data,
+            (const int32_t *) cm->data,
+            (const half    *) raw_mask->data,
+            (T *) dst->data,
+            n_res, ne1, n_raw, n_comp, n_group, k_sel, M_pad,
+            dst->nb[1] / sizeof(T),
+            top_k->nb[0] / si, top_k->nb[1] / si,
+            cm->nb[1] / si,
+            raw_mask->nb[1] / sh);
+}
+
+void ggml_cuda_op_top_k_rows_range(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->type) {
+        case GGML_TYPE_I32:
+            top_k_rows_range_cuda<int32_t>(ctx, dst);
+            break;
+        case GGML_TYPE_F16:
+            top_k_rows_range_cuda<half>(ctx, dst);
+            break;
+        default:
+            GGML_ABORT("unsupported type");
+    }
+}

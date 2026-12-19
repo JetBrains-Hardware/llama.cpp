@@ -1643,6 +1643,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
         std::map<int32_t, ggml_tensor *> gather_sel_of;
         std::map<int32_t, ggml_tensor *> gather_mask_of;
+        // kv_rows path (prefill): compact per-group row lists & masks shared across layers with the same top-k source
+        std::map<int32_t, ggml_tensor *> kv_rows_of;
+        std::map<int32_t, ggml_tensor *> kv_rows_mask_of;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

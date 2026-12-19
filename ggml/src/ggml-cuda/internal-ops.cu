@@ -693,6 +693,28 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+static bool ggml_cuda_internal_top_k_rows_range_supported(const ggml_tensor * op) {
+    const ggml_tensor * top_k    = op->src[0];
+    const ggml_tensor * cm       = op->src[1];
+    const ggml_tensor * raw_mask = op->src[2];
+    if (!top_k || !cm || !raw_mask) {
+        return false;
+    }
+    if ((op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16) ||
+            top_k->type != GGML_TYPE_I32 || cm->type != GGML_TYPE_I32 || raw_mask->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const int32_t n_comp  = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    return n_comp > 0 && n_comp < (1 << 26) && n_group >= 1 && n_group <= 32 &&
+           cm->ne[0] == 2 && cm->nb[0] == sizeof(int32_t) && raw_mask->nb[0] == sizeof(half) &&
+           top_k->ne[1] == cm->ne[1] && raw_mask->ne[1] == cm->ne[1] &&
+           top_k->ne[2] == 1 && top_k->ne[3] == 1 &&
+           cm->ne[2] == 1 && cm->ne[3] == 1 &&
+           raw_mask->ne[2] == 1 && raw_mask->ne[3] == 1 &&
+           (int64_t) n_group * top_k->ne[0] <= 4096;
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -814,7 +836,8 @@ static void ggml_cuda_internal_dflash2_conv(ggml_backend_cuda_context & ctx, ggm
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_top_k_rows",       ggml_cuda_internal_top_k_rows_supported,       ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_top_k_rows_range", ggml_cuda_internal_top_k_rows_range_supported, ggml_cuda_op_top_k_rows_range   },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

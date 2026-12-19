@@ -1131,43 +1131,99 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             // at most window + top-k visible columns per query: lets CUDA FA gather only those
             const int64_t n_kv_max = sparse ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + k_sel : 0;
             const int64_t n_cols   = raw_mask->ne[0] + n_comp;
-            // chunk dense attention queries when [n_cols, nt] mask would exceed 512 MiB (e.g. 512k ctx x 8k/16k ubatch)
-            const int64_t q_chunk  = (n_stream == 1 && nt * n_cols > (INT64_C(1) << 28))
-                ? std::max<int64_t>(512, ((INT64_C(1) << 28) / std::max<int64_t>(1, n_cols)) & ~INT64_C(63))
-                : nt;
-            auto make_kq_mask = [&](ggml_tensor * rm, ggml_tensor * cm, ggml_tensor * tk) -> ggml_tensor * {
-                if (cm->type == GGML_TYPE_I32 && rm->type == GGML_TYPE_F16 &&
-                        rm->ne[1] == cm->ne[1] && rm->ne[2] == cm->ne[2] && rm->ne[3] == cm->ne[3]) {
-                    ggml_tensor * tk4 = ggml_reshape_4d(ctx0, tk, tk->ne[0], cm->ne[1], cm->ne[2], cm->ne[3]);
-                    return ggml_top_k_mask_range_prefix(ctx0, cm, tk4, rm, n_comp, GGML_TYPE_F16);
-                }
-                ggml_tensor * sel_mask = cm->type == GGML_TYPE_I32
-                    ? ggml_top_k_mask_range(ctx0, cm, ggml_reshape_4d(ctx0, tk, tk->ne[0], cm->ne[1], cm->ne[2], cm->ne[3]), n_comp, GGML_TYPE_F16)
-                    : build_top_k_mask(cm, tk, "comp_top_k_mask", il);
-                return ggml_concat(ctx0, rm, sel_mask, 0);
-            };
-            if (q_chunk >= nt) {
-                ggml_tensor * kq_mask = make_kq_mask(raw_mask, ci.kq_mask, top_k);
-                cb(kq_mask, "comp_kq_mask", il);
 
-                out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
-            } else {
-                std::vector<ggml_tensor *> out_parts;
-                for (int64_t t0 = 0; t0 < nt; t0 += q_chunk) {
-                    const int64_t nc = std::min(q_chunk, nt - t0);
-                    ggml_tensor * qc      = ggml_view_3d(ctx0, q, n_embd_head, n_head, nc, q->nb[1], q->nb[2], t0*q->nb[2]);
-                    ggml_tensor * rm_c    = ggml_view_4d(ctx0, raw_mask,   raw_mask->ne[0],   nc, 1, 1, raw_mask->nb[1],   raw_mask->nb[2],   raw_mask->nb[3],   t0*raw_mask->nb[1]);
-                    ggml_tensor * cm_c    = ggml_view_4d(ctx0, ci.kq_mask, ci.kq_mask->ne[0], nc, 1, 1, ci.kq_mask->nb[1], ci.kq_mask->nb[2], ci.kq_mask->nb[3], t0*ci.kq_mask->nb[1]);
-                    ggml_tensor * tk_c    = ggml_view_4d(ctx0, top_k,      top_k->ne[0],      nc, 1, 1, top_k->nb[1],      top_k->nb[2],      top_k->nb[3],      t0*top_k->nb[1]);
-                    ggml_tensor * kq_mask = make_kq_mask(rm_c, cm_c, tk_c);
-                    ggml_tensor * out_c   = build_attn_mha(qc, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
-                    ggml_tensor * out_c3   = ggml_reshape_3d(ctx0, out_c, n_embd_head, n_head, nc);
-                    ggml_build_forward_expand(gf, out_c3);
-                    out_parts.push_back(out_c3);
+            static const bool kv_rows_enabled = [] {
+                const char * e = getenv("LLAMA_DSV41_KV_ROWS");
+                return e == nullptr || atoi(e) != 0;
+            }();
+            static const int64_t kv_rows_group_env = [] {
+                const char * e = getenv("LLAMA_DSV41_KV_ROWS_GROUP");
+                if (e == nullptr || e[0] == '\0') {
+                    return INT64_C(8);
                 }
-                out = out_parts[0];
-                for (size_t i = 1; i < out_parts.size(); ++i) {
-                    out = ggml_concat(ctx0, out, out_parts[i], 2);
+                const int v = atoi(e);
+                return (v >= 1 && v <= 8) ? (int64_t) v : INT64_C(8);
+            }();
+
+            const int64_t n_group      = kv_rows_group_env;
+            const int64_t max_raw_grp  = std::min<int64_t>(n_raw,  n_group * hparams.n_swa);
+            const int64_t max_comp_grp = std::min<int64_t>(n_comp, n_group * k_sel);
+            const int64_t n_res        = GGML_PAD(max_raw_grp + max_comp_grp, 256);
+
+            const bool use_kv_rows = kv_rows_enabled && sparse && cparams.flash_attn && cparams.fused_kv_rows &&
+                    n_stream == 1 && raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_I32 &&
+                    raw_mask->ne[0] == n_raw && raw_mask->ne[1] == nt && ci.kq_mask->ne[1] == nt &&
+                    n_cols > n_res && n_group * k_sel <= 4096 && n_comp < (1 << 26);
+
+            if (use_kv_rows) {
+                const int64_t n_grp = (nt + n_group - 1) / n_group;
+                const int64_t n_pad = n_grp * n_group;
+
+                ggml_tensor *& kv_rows = kv_rows_of[topk_src];
+                ggml_tensor *& kq_mask = kv_rows_mask_of[topk_src];
+                if (!kv_rows || !kq_mask) {
+                    ggml_tensor * tk4 = ggml_reshape_4d(ctx0, top_k, k_sel, nt, 1, 1);
+                    auto make_rows_op = [&](ggml_type type) -> ggml_tensor * {
+                        const int64_t ne1 = type == GGML_TYPE_I32 ? n_grp : n_pad;
+                        ggml_tensor * args[] = { tk4, ci.kq_mask, raw_mask };
+                        ggml_tensor * r = ggml_custom_4d(ctx0, type, n_res, ne1, 1, 1, args, 3,
+                                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows_range"));
+                        const int32_t op_p[2] = { (int32_t) n_comp, (int32_t) n_group };
+                        memcpy(&r->op_params[GGML_INTERNAL_OP_PARAMS], op_p, sizeof(op_p));
+                        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, r, il});
+                        return r;
+                    };
+                    kv_rows = make_rows_op(GGML_TYPE_I32);
+                    ggml_tensor * mask_2d = make_rows_op(GGML_TYPE_F16);
+                    kq_mask = ggml_reshape_4d(ctx0, mask_2d, n_res, n_group, 1, n_grp);
+                    cb(kv_rows, "comp_kv_rows", il);
+                    cb(kq_mask, "comp_kq_mask_rows", il);
+                }
+
+                ggml_tensor * q_attn = n_pad > nt ? ggml_pad(ctx0, q, 0, 0, n_pad - nt, 0) : q;
+                out = build_attn_mha(q_attn, k_all, k_all, kq_mask, kv_rows, nullptr, nullptr, layer.attn_sinks, nullptr, 0, kq_scale, il);
+                if (n_pad > nt) {
+                    out = ggml_view_2d(ctx0, out, out->ne[0], nt, out->nb[1], 0);
+                }
+            } else {
+                // chunk dense attention queries when [n_cols, nt] mask would exceed 512 MiB (e.g. 512k ctx x 8k/16k ubatch)
+                const int64_t q_chunk  = (n_stream == 1 && nt * n_cols > (INT64_C(1) << 28))
+                    ? std::max<int64_t>(512, ((INT64_C(1) << 28) / std::max<int64_t>(1, n_cols)) & ~INT64_C(63))
+                    : nt;
+                auto make_kq_mask = [&](ggml_tensor * rm, ggml_tensor * cm, ggml_tensor * tk) -> ggml_tensor * {
+                    if (cm->type == GGML_TYPE_I32 && rm->type == GGML_TYPE_F16 &&
+                            rm->ne[1] == cm->ne[1] && rm->ne[2] == cm->ne[2] && rm->ne[3] == cm->ne[3]) {
+                        ggml_tensor * tk4 = ggml_reshape_4d(ctx0, tk, tk->ne[0], cm->ne[1], cm->ne[2], cm->ne[3]);
+                        return ggml_top_k_mask_range_prefix(ctx0, cm, tk4, rm, n_comp, GGML_TYPE_F16);
+                    }
+                    ggml_tensor * sel_mask = cm->type == GGML_TYPE_I32
+                        ? ggml_top_k_mask_range(ctx0, cm, ggml_reshape_4d(ctx0, tk, tk->ne[0], cm->ne[1], cm->ne[2], cm->ne[3]), n_comp, GGML_TYPE_F16)
+                        : build_top_k_mask(cm, tk, "comp_top_k_mask", il);
+                    return ggml_concat(ctx0, rm, sel_mask, 0);
+                };
+                if (q_chunk >= nt) {
+                    ggml_tensor * kq_mask = make_kq_mask(raw_mask, ci.kq_mask, top_k);
+                    cb(kq_mask, "comp_kq_mask", il);
+
+                    out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+                } else {
+                    std::vector<ggml_tensor *> out_parts;
+                    for (int64_t t0 = 0; t0 < nt; t0 += q_chunk) {
+                        const int64_t nc = std::min(q_chunk, nt - t0);
+                        ggml_tensor * qc      = ggml_view_3d(ctx0, q, n_embd_head, n_head, nc, q->nb[1], q->nb[2], t0*q->nb[2]);
+                        ggml_tensor * rm_c    = ggml_view_4d(ctx0, raw_mask,   raw_mask->ne[0],   nc, 1, 1, raw_mask->nb[1],   raw_mask->nb[2],   raw_mask->nb[3],   t0*raw_mask->nb[1]);
+                        ggml_tensor * cm_c    = ggml_view_4d(ctx0, ci.kq_mask, ci.kq_mask->ne[0], nc, 1, 1, ci.kq_mask->nb[1], ci.kq_mask->nb[2], ci.kq_mask->nb[3], t0*ci.kq_mask->nb[1]);
+                        ggml_tensor * tk_c    = ggml_view_4d(ctx0, top_k,      top_k->ne[0],      nc, 1, 1, top_k->nb[1],      top_k->nb[2],      top_k->nb[3],      t0*top_k->nb[1]);
+                        ggml_tensor * kq_mask = make_kq_mask(rm_c, cm_c, tk_c);
+                        ggml_tensor * out_c   = build_attn_mha(qc, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+                        ggml_tensor * out_c3   = ggml_reshape_3d(ctx0, out_c, n_embd_head, n_head, nc);
+                        ggml_build_forward_expand(gf, out_c3);
+                        out_parts.push_back(out_c3);
+                    }
+                    out = out_parts[0];
+                    for (size_t i = 1; i < out_parts.size(); ++i) {
+                        out = ggml_concat(ctx0, out, out_parts[i], 2);
+                    }
                 }
             }
         }
@@ -1400,6 +1456,8 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 gather_k_of.clear();
                 gather_sel_of.clear();
                 gather_mask_of.clear();
+                kv_rows_of.clear();
+                kv_rows_mask_of.clear();
             }
 
             inp_dsv4 = inp_dsv4_pruned.get();
