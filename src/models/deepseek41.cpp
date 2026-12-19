@@ -474,8 +474,9 @@ public:
 
     std::vector<ggml_tensor *> engram_ids;
     std::vector<const ggml_tensor *> engram_tab; // non-null: host table, rows gathered in set_input
-    ggml_tensor * engram_keep = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
-    ggml_tensor * cand_pin = nullptr;
+    ggml_tensor * engram_keep  = nullptr;    // 0 for embedding (image) tokens; only in mixed ubatches
+    ggml_tensor * cand_pin     = nullptr;    // I32 [1, n_tok, 1, n_stream]: block index of newest visible row (0 if none)
+    ggml_tensor * cand_pin_val = nullptr;    // F32 [1, n_tok, 1, n_stream]: 1e30f if nv > 0 else 0.0f
     bool cand_csa = false;
 
     ggml_tensor * inp_prune_keep = nullptr;
@@ -581,22 +582,25 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(engram_keep, keep.data(), 0, keep.size()*sizeof(float));
     }
 
-    if (cand_pin && cand_pin->buffer) {
+    if (cand_pin && cand_pin->buffer && cand_pin_val && cand_pin_val->buffer) {
         const auto & plan = cand_plan(*ubatch);
-        const int64_t n_blk = cand_pin->ne[0];
-        const int64_t bs    = model.hparams.dsv41_cand_block_size;
+        const int64_t bs  = model.hparams.dsv41_cand_block_size;
+        const int64_t n_blk = (plan.n_kv + bs - 1)/bs;
         GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) ubatch->n_tokens);
-        std::vector<float> pin(n_blk*ubatch->n_tokens, 0.0f);
+        std::vector<int32_t> pin_idx(ubatch->n_tokens, 0);
+        std::vector<float>   pin_val(ubatch->n_tokens, 0.0f);
         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
             const int64_t nv = plan.n_visible[i];
             if (nv > 0) {
                 // the block of the newest visible row: in a unified cache its row in the shared stream
                 const int64_t row = plan.phys_row((uint32_t) i, nv - 1);
                 GGML_ASSERT(row >= 0 && row/bs < n_blk);
-                pin[i*n_blk + row/bs] = 1e30f;
+                pin_idx[i] = (int32_t) (row/bs);
+                pin_val[i] = 1e30f;
             }
         }
-        ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
+        ggml_backend_tensor_set(cand_pin,     pin_idx.data(), 0, pin_idx.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(cand_pin_val, pin_val.data(), 0, pin_val.size()*sizeof(float));
     }
 
     if (out_k_idxs || out_raw_mask) {
@@ -698,8 +702,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     }
     if (cand_pin) {
         const auto & plan = cand_plan(params.ubatch);
-        const int64_t bs = model.hparams.dsv41_cand_block_size;
-        res &= plan.n_kv > 0 && cand_pin->ne[0] == (plan.n_kv + bs - 1)/bs;
+        res &= plan.n_kv > 0;
         res &= cand_pin->ne[1]*cand_pin->ne[3] == (int64_t) params.ubatch.n_tokens;
     }
 
@@ -772,6 +775,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
         ggml_tensor * cand_pin,
+        ggml_tensor * cand_pin_val,
         int il) {
     const auto & layer = model.layers[il];
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
@@ -915,11 +919,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 : std::max({ (n_tok + 63)/64, (INT64_C(1) << 26)/(n_idx_head*n_comp*n_stream), INT64_C(1) });
 
             const int32_t cand_src = hparams.dsv41_cand_src;
-            const bool    pick_blk = cand_src == il && cand_pin;              // level one: pick the candidate blocks
+            const bool    pick_blk = cand_src == il && cand_pin && cand_pin_val; // level one: pick the candidate blocks
             const bool    use_blk  = cand_src >= 0 && cand_src < il && cand_sel; // level two: score inside them
             const int64_t bs       = hparams.dsv41_cand_block_size;
             const int64_t n_blk    = pick_blk || use_blk ? (n_comp + bs - 1)/bs : 0;
-            GGML_ASSERT(!pick_blk || cand_pin->ne[0] == n_blk);
             GGML_ASSERT(!use_blk  || cand_n_comp == n_comp);
 
             ggml_tensor * ik_p = fused_idx ? nullptr : ggml_permute(ctx0, ik, 0, 2, 1, 3);
@@ -957,7 +960,15 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                         s2 = ggml_concat(ctx0, s2, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_blk*bs - n_comp, nc*n_stream), -INFINITY), 0);
                     }
                     ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
-                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
+                    ggml_tensor * p_idx = ggml_cont(ctx0, rows(cand_pin));
+                    ggml_tensor * p_val = ggml_cont(ctx0, rows(cand_pin_val));
+                    // fill a computed node (not a new leaf) so ggml_gallocr reuses p_buf across chunks
+                    ggml_tensor * p_buf = ggml_fill(ctx0, ggml_reshape_4d(ctx0, bmax, 1, n_blk, nc*n_stream, 1), 0.0f);
+                    p_buf = ggml_set_rows(ctx0, p_buf,
+                        ggml_reshape_4d(ctx0, p_val, 1, 1, nc*n_stream, 1),
+                        ggml_reshape_3d(ctx0, p_idx, 1, nc*n_stream, 1));
+                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream),
+                        ggml_reshape_4d(ctx0, p_buf, n_blk, nc, 1, n_stream));
                     cb(bmax, "cand_block_score", il);
                     ggml_tensor * sel_c = ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk));
                     ggml_build_forward_expand(gf, sel_c);
@@ -1272,17 +1283,20 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         ggml_set_name(engram_keep, "engram_keep");
         inp41->engram_keep = engram_keep;
     }
-    ggml_tensor * cand_pin = nullptr;
+    ggml_tensor * cand_pin     = nullptr;
+    ggml_tensor * cand_pin_val = nullptr;
     if (hparams.dsv41_cand_src >= 0) {
         inp41->cand_csa = hparams.dsv4_compress_ratios[hparams.dsv41_cand_src] == 2;
         const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
         if (ci.kq_mask) {
-            const int64_t bs = hparams.dsv41_cand_block_size;
-            const int64_t n_ci_kv = ci.n_kv > 0 ? ci.n_kv : ci.kq_mask->ne[0];
-            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (n_ci_kv + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+            cand_pin     = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, 1, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+            cand_pin_val = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
             ggml_set_input(cand_pin);
+            ggml_set_input(cand_pin_val);
             ggml_set_name(cand_pin, "cand_pin");
-            inp41->cand_pin = cand_pin;
+            ggml_set_name(cand_pin_val, "cand_pin_val");
+            inp41->cand_pin     = cand_pin;
+            inp41->cand_pin_val = cand_pin_val;
         }
     }
     auto * inp41_ptr = inp41.get();
@@ -1420,7 +1434,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
-        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, il);
+        cur = build_attention41(model, inp_dsv4, cur, inp_pos, cand_pin, cand_pin_val, il);
 
         inpL = build_hc_post(cur, residual, attn_mix.post, attn_mix.comb, il);
         cb(inpL, "hc_attn_post", il);

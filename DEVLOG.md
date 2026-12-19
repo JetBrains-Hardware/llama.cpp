@@ -235,6 +235,27 @@ At `-c 524288` (512k context), `-ub 8192` OOM'd trying to allocate `31,573 MiB` 
   - Overall 441,521 tok: `1,071.9 tok/s (411.9 s, ub=2048)` -> **`2,195.2 tok/s (201.1 s, ub=8192)`** (**2.05x faster**; `3,539 tok/s` at 16k, `2,468` at 64k, `2,155` at 128k, `1,802` at 256k, `1,682` at 424k).
   - *(Note: `-ub 16384` at `-c 524288` also dropped from `56,126 MiB -> 14,517 MiB` and ran at `3,856 tok/s` at 32k / `2,126 tok/s` at 256k / `1,893 tok/s` at 320k, hitting a WDDM OOM at ~384k inside `cand_pin`.)*
 
+---
+
+## Commit 11: Compact `I32`/`F32` `cand_pin` (`64 KB` vs `3.0 GiB`) to fix `-c 524288 -ub 16384` OOM (`src/models/deepseek41.cpp`, `src/models/models.h`)
+
+### Problem
+With `deepseek41.attention.indexer.candidate_block_size = 8`, `cand_pin` (`F32 [n_blk, n_tokens]`) grew to `49,152 x 16,384 x 4 B = 3.0 GiB` at 384k context (`ub#24`), spending `735 ms` per ubatch allocating/zeroing/uploading a 3 GiB pageable buffer with at most **one** non-zero (`1e30f`) per token and triggering a WDDM `cudaErrorMemoryAllocation` OOM at 384k.
+
+### Changes
+- Replaced `cand_pin` (`F32 [n_blk, n_tokens]`) with two compact 1D inputs: `cand_pin` (`I32 [1, n_tok, 1, n_stream]`, block index `row / bs`) and `cand_pin_val` (`F32 [1, n_tok, 1, n_stream]`, `1e30f` if `nv > 0` else `0.0f`) — `128 KB` total instead of `3.0 GiB`.
+- In `build_attention41()` (`pick_blk`), expand `p_buf` per chunk on a computed node (`ggml_fill(ctx0, ggml_reshape_4d(ctx0, bmax, ...), 0.0f)`) so `ggml_gallocr` immediately reuses the chunk buffer instead of retaining per-chunk leaves.
+
+### Parity & Measurements
+- **Bit-exact parity (`req_50k.json`, 41,565 tok, `-c 65536 -b 65536 -ub 16384`, greedy 64 tok):**
+  - **`3,252.7 tok/s`** (`12.78 s`) | `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.000000`, `mean_lp_diff=0.000000`.
+- **512k context prefill (`441,521` tokens, `-c 524288 -b 65536 -ub 16384`, `--ctx-checkpoints 0`, `PREFILL_BORROW=1`, `PREFETCH_EXPERTS=1, DEPTH=2`, no DSpark):**
+  - `CUDA0` compute buffer: `56,126 MiB (OOM) -> 17,264 MiB (with leaf) -> 13,168 MiB` (**-43.0 GiB**).
+  - `set_inputs` at 384k–416k: `735 ms -> 118–149 ms`.
+  - **Overall 441,521 tok:** **`2,306.7 tok/s` (`191.41 s` = 3m 11s)** — **2.15x faster** than the `ub=2048` baseline (`1,071.9 tok/s`, `411.9 s`).
+  - Per-ubatch curve: `3,372 tok/s` (32k) -> `2,682` (64k) -> `2,518` (128k) -> `2,176` (192k) -> `2,035` (256k) -> `1,862` (320k) -> `1,874` (416k).
+
+
 
 
 

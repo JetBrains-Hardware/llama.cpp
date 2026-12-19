@@ -1628,6 +1628,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
                 ggml_tensor * cand_pin,
+                ggml_tensor * cand_pin_val,
                 int il);
 
         std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
