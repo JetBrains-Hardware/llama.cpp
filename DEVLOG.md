@@ -421,6 +421,20 @@ On Windows WDDM, CUDA kernel/H2D submissions are batched in user-mode command bu
 - T2 (512 tok): `34.38 t/s (14,863 ms)` -> **`34.58 t/s (14,775 ms)`** with profiler enabled, **`35.13 t/s (14,545 ms, 28.41 ms/tok)`** clean (`T1 = 30.26 t/s`, `75.27 ms/step` verify).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.001745`.
 
+---
+
+## Commit 21: Re-upload device MoE lookup tables in `vram_reclaim()` (`src/llama-moe-cache.cpp`)
+
+### Problem
+Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1` + `LLAMA_MOE_CACHE_DEVICE=1`, `vram_reclaim()` reallocated `d.buf` and zero-filled it, leaving `g.map` filled with `0` (slot 0) instead of `-1` (empty) and leaving `g.dev.counts` stale (causing unsigned underflow in hit/miss metrics and `2/64` broken parity because `GGML_OP_MOE_CACHE_LOOKUP` treated every expert as cached at zeroed slot 0).
+
+### Changes
+- `src/llama-moe-cache.cpp`: In `vram_reclaim()`, reset `g.dev.counts`, bump `g.gen++`, and call `upload_lookup(g)` whenever `g.dev_lookup && g.map && g.state`.
+
+### Measurements (`req_50k.json`, `LLAMA_MOE_CACHE_DEVICE=1 LLAMA_MOE_CPU_POOL=1`)
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `2/64` (`max_lp_diff=3.48`) -> **`exact_text=True`, `tok_match=64/64`, `mean_lp_diff=0.002056`**.
+- Note: Device lookup (SM zero-copy PCIe reads) remains slower than host lookup + DMA `cudaMemcpyAsync` on Windows RTX 5090 (`28.69 t/s` vs `35.13 t/s` T2), so `LLAMA_MOE_CACHE_DEVICE=0` stays the recommended default.
+
 
 
 

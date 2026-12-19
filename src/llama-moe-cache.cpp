@@ -3710,9 +3710,15 @@ struct llama_moe_cache::impl {
                 ggml_backend_buffer_set_usage(g.dev.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 g.dev.host_newer = true;
                 g.dev.dev_newer  = false;
+                g.dev.counts[0]  = 0;
+                g.dev.counts[1]  = 0;
                 reclaimed += ggml_backend_buffer_get_size(g.dev.buf.get());
             }
             g.dev_newer = false;
+            g.gen++;
+            if (g.dev_lookup && g.map != nullptr && g.state != nullptr) {
+                upload_lookup(g);
+            }
         }
         vram_lent = false;
         LLAMA_LOG_INFO("%s: reclaimed %.2f MiB of MoE cache VRAM for decode\n", __func__, reclaimed/1024.0/1024.0);
