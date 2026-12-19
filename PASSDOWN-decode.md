@@ -4,52 +4,55 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
+  - `cd4674587` — `docs : add atomic commit and DEVLOG.md rule to AGENTS.md`
+  - `894463dee` — `dsv41 : add opt-in decode profiler (LLAMA_DSV41_PROF_DECODE=1, GGML_CUDA_PROF_OPS=2)`
+  - `aa5fa1058` — `dsv41 : re-upload device MoE lookup tables in vram_reclaim()`
+  - `83022a8ab` — `sched : flush Windows WDDM CUDA stream before CPU splits (GGML_SCHED_WDDM_FLUSH)`
+  - `bf3052555` — `cuda : eliminate decode host_sync stalls via n>=1 1 MiB pinned input batching`
   - `afe1c885d` — `dsv41 : add opt-in async next-layer MoE expert prefetcher (LLAMA_DSV41_PREFETCH_EXP=1)`
   - `c162fabc5` — `dsv41 : reclaim decode VRAM from layer_inp_dev and -cmoed draft compute buffer`
-  - `baa053703` — `cuda : 2D L2-tile lightning-indexer cuBLAS with CUBLAS_COMPUTE_16F and half2 reduce` (end of prefill phase)
-- **Hardware:** Windows 11 RTX 5090 (32,606 MiB VRAM, `sm_120`, 1,792 GB/s HBM, 56.8 GB/s PCIe 5.0 x16 H2D pinned) + Ryzen 9 9950X3D (16C/32T) + 192 GiB DDR5.
-- **Target Model:** `models/deepseek-v4.1-flash-1214/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf` (149.6 GiB routed experts 100% pinned in RAM via `LLAMA_MOE_CACHE_PIN_FRAC=0.82`, 7.36 GiB dense on GPU, 125.9 GiB Engram lazy-mmap on NVMe).
-- **Drafter:**
-  - Original: `models/deepseek-v4.1-flash-1214/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (`7,602 MiB`: `6,885 MiB` MXFP4 MoE experts = 90.6%, `717 MiB` dense/attn/Markov = 9.4%).
-  - Quantized experts-only copy (in `tmp/`): `engine-experiments/tmp/dspark_exp_q2k.gguf` (`4,902 MiB`, generated via `llama-quantize --allow-requantize --tensor-type "ffn_.*_exps=q2_k" ... Q8_0 16` — keeps dense/Markov/attn at `Q8_0`).
+- **Repo Rule (`AGENTS.md`):** Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity).
+- **Hardware:** Windows 11 RTX 5090 (32,606 MiB VRAM, `sm_120`, 1,792 GB/s HBM3e, 56.8 GB/s PCIe 5.0 x16 contiguous H2D pinned) + Ryzen 9 9950X3D (16C/32T, ~75 GB/s dual-channel DDR5) + 192 GiB DDR5.
+- **Target Model:** `models/deepseek-v4.1-flash-1214/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf` (40 layers, `n_embd=5120`, `n_expert=384`, `n_expert_used=6`, 149.6 GiB routed experts 100% pinned in RAM via `LLAMA_MOE_CACHE_PIN_FRAC=0.82` = `9.74 MiB/expert`, 7.36 GiB dense on GPU, 125.9 GiB Engram lazy-mmap on NVMe).
+- **Drafter:** `engine-experiments/tmp/dspark_exp_q2k.gguf` (`4,902 MiB`, Q2_K experts + Q8_0 dense/Markov/attn; `650 MiB` VRAM with `-cmoed`, `8.8 ms/step` CPU draft).
 - **Build Command:** `cmd //c "engine-experiments\tmp\build_target.bat engine-experiments\wt-dsv41-unsloth llama-server"` (MSVC 19.44, CUDA 13.4, Ninja).
 
-## Benchmark & Parity Scripts (in `engine-experiments/tmp/`)
+## Benchmark, Profiling & Parity Commands (run from `C:/Users/erokh/junie-local-project`)
 - **50k Decode Benchmark:** `bash engine-experiments/tmp/run_decode_exp.sh <tag> <moe_mib> [extra args...]`
-  - Runs `engine-experiments/tmp/bench_dsv41_decode50k.py` on `engine-experiments/traces/replays/req_50k.json` (`-c 65536 -fa on -t 16 -b 8192 -ub 8192 --metrics`):
-    - **T1:** post-prefill natural generation (~141–146 tok @ 43.6k ctx)
-    - **T2:** 512-tok steady-state decode @ 43.6k ctx
-  - Reports tok/s, ms/tok, DSpark acceptance, Prometheus `/metrics` MoE hit rate & MiB/step uploaded, and `nvidia-smi` VRAM.
-- **Parity Check:** `bash engine-experiments/tmp/run_measure.sh 65536 17500 0 python engine-experiments/tmp/check_compact_parity.py cmp engine-experiments/tmp/par_out.json engine-experiments/tmp/par_ref.json` (must match 64/64 tokens).
-- **Note:** `engine-experiments/scripts/common/gpurun.sh` still points its `LOCK=` path at the old `llama-experiments/tmp/` name; invoke `run_decode_exp.sh` / `run_measure.sh` directly after checking `nvidia-smi`.
+  - Standard winning flags: `bash engine-experiments/tmp/run_decode_exp.sh <tag> 21500 -md engine-experiments/tmp/dspark_exp_q2k.gguf -cmoed --moe-cache-cpu-share 0.45`
+  - Add `LLAMA_DSV41_PROF_DECODE=1` for undistorted 50-step wall-clock breakdown (`sched`, `moe_copy`, `engram`, `cuda_graph`).
+  - Add `GGML_CUDA_PROF_OPS=2 GGML_CUDA_PROF_OPS_SPLITS=81 GGML_CUDA_PROF_OPS_EVERY=4050` for CUDA-event per-op GPU timing (disables CUDA graphs).
+- **Parity Check (must match 64/64 tokens):** `bash engine-experiments/tmp/run_measure.sh 65536 17500 0 python engine-experiments/tmp/check_compact_parity.py cmp engine-experiments/tmp/par_out.json engine-experiments/tmp/par_ref.json`
 
-## Verified Findings & Measurements (`req_50k.json`, T2 = 512 tok @ 43.6k ctx)
+## Verified Measurements (`req_50k.json`, T2 = 512 tok @ 43.6k ctx, `21,458 MiB` MoE cache)
 
-| Config | Drafter VRAM | MoE Cache | T2 Decode | Draft / Step | Verify / Step | Hit Rate & PCIe / Step |
-|---|---:|---:|---:|---:|---:|---|
-| `dspark-Q8_0` GPU (14.0 GiB) | 7,602 MiB | 13,961 MiB | 30.04 t/s | 1.8 ms | 121.5 ms | `60.7%`, `1,943 MiB/step` (~34.2 ms) |
-| `dspark` full `Q2_K` GPU | 4,901 MiB | 14,174 MiB | 23.21 t/s | 1.6 ms | 121.3 ms | *(bad: crushed dense/Markov, acc 67% -> 46%)* |
-| `dspark_exp_q2k` GPU | 4,902 MiB | 16,775 MiB | 30.52 t/s | 1.6 ms | 112.3 ms | *(dense kept Q8_0, acc 62.1%)* |
-| `dspark-Q8_0` + `-cmoed` | 717 MiB | 19,962 MiB | 30.86 t/s | 12.7 ms | 99.9 ms | *(CPU MXFP4 draft)* |
-| **`dspark_exp_q2k` + `-cmoed` (after `c162fabc5`)** | **650 MiB** | **21,458 MiB** | **31.23–33.35 t/s** | **8.3–9.3 ms** | **99.7 ms** | **`69.8%`**, **`1,536 MiB/step`** (~27.0 ms) |
-| `+ PREFETCH_EXP=1 (K=6, min_votes=2, max=4)` | 650 MiB | 21,458 MiB | 32.14 t/s | 8.3 ms | 99.8 ms | `73.6%`, `1,622 MiB/step` (~28.6 ms) |
-| `PREFETCH_EXP=0, cpu_share=0.00` | 650 MiB | 21,458 MiB | 31.59 t/s | 8.3 ms | 110.6 ms | `70.5%`, `2,269 MiB/step` (~39.9 ms) |
+| Config | T1-50k | T2-512 | T2 Verify (ms/step) | `host_sync` | `copy_wt` | `cpu_run` | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Pre-session baseline (`cpu_share=0.35`) | 28.54 t/s | 33.77 t/s | 79.84 ms | 18.92 ms | 21.89 ms | 35.95 ms | `PASSDOWN` range: 31.23–33.35 t/s |
+| `bf3052555` (`input-batch.cu` `n>=1, 1 MiB`) `cs=0.35` | 29.72 t/s | 34.17–34.38 t/s | 78.39 ms | **0.00 ms** | 43.00 ms | 31.33 ms | Eliminated all 40x/step `host_sync` stalls |
+| **`bf3052555` + `83022a8ab` (`WDDM flush`) + `cs=0.45`** | **30.26 t/s** | **35.13 t/s** | **75.27 ms** | **0.00 ms** | **33.04 ms** | **38.23 ms** | **Current best (`28.41 ms/tok`, 64/64 parity)** |
+| `cs=0.00` (pure GPU, no CPU offload) | 27.53 t/s | 31.88 t/s | 83.07 ms | 15.79 ms | 65.58 ms | 0.00 ms | Regression: `28.5 ms + MiB / 32.3 GB/s` |
+| `LLAMA_MOE_CACHE_DEVICE=1 LLAMA_MOE_CPU_POOL=1` | 25.11 t/s | 28.69 t/s | ~100 ms | — | — | — | Fixed `vram_reclaim()` (`2/64 -> 64/64`), but SM zero-copy PCIe < DMA |
+| `LLAMA_MOE_CACHE_DOWN_DMA=0` (`cs=0.35`) | 27.84 t/s | 33.66 t/s | 80.49 ms | 19.39 ms | 21.94 ms | 36.58 ms | Worse; keep `DOWN_DMA=1` |
+| `LLAMA_DSV41_PREFETCH_EXP=1` (`cs=0.45`) | 29.35 t/s | 34.04 t/s | 75.32 ms | 0.00 ms | 37.45 ms | 33.93 ms | Hit rate `70.1 -> 73.8%`, net verify time flat |
+| CUDA 13.4 `cudaMemcpyBatchAsync` | — | — | — | — | — | — | Reverted: illegal memory access on WDDM `cudaHostRegisterReadOnly` mmap |
 
-### Key Conclusions So Far
-1. **VRAM optimizations completed (`c162fabc5`):**
-   - Shrunk `layer_inp_dev` during decode (`480 MiB -> 3.75 MiB` at `-b 8192`; `3,840 MiB -> 3.75 MiB` at `-b 65536`, fixing WDDM spill so `-b 65536 -ub 16384` prefills at `3,228 tok/s`).
-   - Shrunk `-cmoed` draft compute buffer (`494 MiB -> 11.04 MiB` for Q2_K, `787 MiB -> ~11 MiB` for MXFP4).
-   - Full-drafter eviction per step during checking is strictly worse (PCIe reload costs `86–134 ms/step` and wipes persistent MoE cache slots); permanent `-cmoed` + `dspark_exp_q2k` is the winner (`650 MiB` VRAM, `8.3 ms` CPU draft, `21.5 GiB` MoE cache).
-2. **Next-layer expert prediction (`afe1c885d`):**
-   - Router prediction recall is strong (Horizon A `pre-attn`: `80.4%` at `K=6`, `87.0%` at `K=8`; Horizon B `pre-ffn(il-1)`: `71.0%` at `K=6`, `78.5%` at `K=8`, `L30-39` up to `92–97%` at `K=12`).
-   - However, aggressive prefetching (`min_votes=1`) doubled PCIe uploads due to false positives + stealing `cpu_share` misses; selective prefetching (`min_votes=2, max=4`) raised hit rate `69.8% -> 73.6%` (`31.23 -> 32.14 t/s`) but left verify step time flat (`99.7 -> 99.8 ms/step`).
-3. **The Real Bottleneck to Profile Next (`~71–73 ms/step` non-PCIe overhead):**
-   - Comparing `cpu_share=0.00` (`2,269 MiB/step`, `110.6 ms/step`) vs `cpu_share=0.35` (`1,536 MiB/step`, `99.7 ms/step`) shows raw PCIe H2D is only **`~27 ms/step`** (at `cpu_share=0.35`) to **`~40 ms/step`** (at `cpu_share=0.00`).
-   - **~71–73 ms/step (~73% of verify time!) is NOT PCIe bandwidth.**
+## Exact Bottleneck & Roofline Math (5-Token Verify Step)
+- **GPU Compute Floor (`28.5 ms/step` measured CUDA-graphed vs `8.0 ms/step` raw HBM floor):**
+  - CUDA graphs hit **99.4%** (`gpu_launch = 1.6 ms/step`). Engram NVMe gather is only `0.4–1.2 ms/step`. `llama_moe_cache::copy()` host CPU work is only `2.4–3.5 ms/step`.
+  - Top GPU ops (`GGML_CUDA_PROF_OPS=2`): `MUL_MAT` 26.0%, `MUL_MAT_ID` 17.6%, `CONCAT+REPEAT` 14.2% (`src/models/deepseek41.cpp:1117–1120` repeats `raw_k` 5x and concats with `comp_k` on all 40 layers), `FLASH_ATTN_EXT` 10.4%, `DSV4_HC_*` 8.6%, `TOP_K` 1.8%, `LIGHTNING_INDEXER` 0.9%.
+- **The #1 Bottleneck — Fragmented PCIe H2D (`32.3 GB/s` observed vs `56.8 GB/s` peak):**
+  - 4 windows of `cpu_share=0.00` fit `Verify_ms = 28.5 + Upload_MiB / 32.3 GB/s` to within `0.8 ms`.
+  - At `cpu_share=0.00`, `1,745 MiB/step` (185 missing experts × 9.74 MiB) takes **`54.0 ms/step`** at `32.3 GB/s` instead of **`30.7 ms/step`** at `56.8 GB/s` (**`+23.3 ms/step` lost**).
+  - At `cpu_share=0.45`, `1,025 MiB/step` goes over PCIe (`31.7 ms`) and `863 MiB/step` runs on CPU (`38.2 ms` @ `22.6 GB/s` IQ2/IQ3).
+  - **Why this is the biggest unlock (`35 -> 50–84 tok/s`):** At `56.8 GB/s`, the `28.5 ms` GPU compute + `8.8 ms` draft window can transfer `37.3 ms × 56.8 MB/ms = 2,119 MiB/step > 1,745 MiB/step`, meaning **full-speed PCIe + compute/H2D overlap can hide nearly 100% of MoE misses** and approach the `~65–84 tok/s` GPU compute floor.
 
-## Immediate Next Steps
-1. **Profile the `99.7 ms/step` 5-token decode verify step on `req_50k.json`** (`dspark_exp_q2k` + `-cmoed`, `21,458 MiB` MoE cache) to get an exact millisecond breakdown of:
-   - The **40 per-layer `ggml_backend_synchronize(backend)` host-GPU stalls + `llama_moe_cache::copy()` host/WDDM submission overhead** (note: `LLAMA_MOE_CACHE_DEVICE=0` forces host lookup on every layer; check whether `LLAMA_MOE_CACHE_IN_GRAPH_PINNED=1` or device-side lookup / batching works on Windows WDDM).
-   - **Per-op GPU compute time** during 5-token decode at 43.6k context (`FLASH_ATTN_EXT`, `LIGHTNING_INDEXER`, `MUL_MAT_ID`, `MUL_MAT`, `DSV4_HC_POST`, `TOP_K`, etc. — note `GGML_CUDA_PROF_OPS=1` currently filters `sum > 500.0 ms`, so lower/make that threshold configurable for decode!).
-   - **CPU expert pool (`cpu_share=0.35`) wait time** vs GPU overlap and **Engram NVMe gather time** during decode.
-2. Once the exact ms breakdown is known, attack the largest contributor(s) one commit at a time (each with `check_compact_parity.py` verification + `DEVLOG.md` update).
+## Immediate Next Steps (Focus: Closing the `32.3 -> 56.8 GB/s` PCIe Gap & H2D/Compute Overlap)
+1. **Read Strata sources for inspiration** before designing the implementation:
+   - Local Strata repos/worktrees: `~/llm/engines/strata-src` (and `~/llm/engines/strata-src-deploy`, `strata-origin`, `strata-proto`, `strata-qsa`), including branches `expert-prefetch`, `chain-route`, `layer-runner`, `lead2-land`, `deploy`.
+   - Also check `git -C ~/llm/engines/strata-src ls-remote origin` (`https://github.com/Niko1221/Strata.git`) and git history for the branch/commits that previously had **DeepSeek** support — study how Strata achieved near-peak PCIe H2D bandwidth on Windows WDDM, packed/staged expert weights (`gate+up+down`), overlapped H2D with Attention/Router compute, and structured its expert cache/prefetch pipeline (`STRATA_ADAPT_FETCH`, `STRATA_L2_PF`, etc.).
+2. **Diagnose why `llama.cpp` MoE H2D only reaches `32.3 GB/s` on Windows WDDM** (microbenchmark or instrument):
+   - Fragmented 3× `3.17 MiB` `cudaMemcpyAsync` calls (`gate`, `up`, `down` + small `scale_banks`) vs packed `9.74 MiB` contiguous per-expert transfers.
+   - `cudaHostRegisterReadOnly` mmap vs `cudaMallocHost` pinned staging / dedicated copy engine stream.
+   - PCIe sitting 100% idle during the `~19 ms/step` of Attention+Router compute.
+3. **Implement and benchmark the highest-leverage PCIe/overlap wins** as atomic commits (each with `check_compact_parity.py` 64/64 parity check + `DEVLOG.md` entry).

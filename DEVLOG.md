@@ -453,6 +453,12 @@ Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1` + `LLAMA_MOE_CACHE_DEVICE=1`, `vram_rec
 
 - Added rule to `AGENTS.md` requiring every change to be an atomic commit with a corresponding `DEVLOG.md` entry.
 
+---
+
+## Commit 24: Update `PASSDOWN-decode.md` with profiling, wins, and Strata PCIe study plan (`PASSDOWN-decode.md`)
+
+- Recorded Commits 19–23 (`35.13 t/s` T2, `30.26 t/s` T1, `64/64` parity), roofline napkin math (`28.5 ms` GPU floor, `32.3 GB/s` vs `56.8 GB/s` PCIe H2D), and next-session plan to study Strata sources (including historical DeepSeek branch).
+
 
 
 
