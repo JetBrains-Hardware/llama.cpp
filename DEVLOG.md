@@ -530,6 +530,13 @@ In `src/models/deepseek41.cpp:1102-1120`, sparse gathered attention repeated `ra
 - Note on T2-512 `req_50k.json`: T1 `33.05 t/s`, T2 `37.47 t/s` (draft acceptance shifted `3.12 -> 3.02` due to 512-bit float reduction order, adding 5 verify steps; per-step verify time improved `-4.7%`).
 - Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.057666`, `mean_lp_diff=0.001928`.
 
+---
+
+## Commit 29: Update `PASSDOWN-decode.md` with Commits 25-28 results and `dspark` efficiency handoff (`PASSDOWN-decode.md`)
+
+- Recorded Commits 25-28 (`33.04-33.05 t/s` T1, `39.05 t/s` peak T2 / `64.69 ms/step` verify, `21.55 t/s` 1-tok, `-66 MiB` VRAM, `64/64` parity), post-Commit-28 bottleneck profile (`copy_wt=24.15 ms`, `cpu_run=36.24 ms` @ `~52.7 GB/s` DDR5), and next-session focus on why `dspark` speculative drafting yields only `~1.6-1.7x` net speedup despite `3.02-3.54` mean accepted tokens.
+
+
 
 
 
