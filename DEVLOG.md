@@ -571,6 +571,30 @@ In the `use_kv_rows` / dense attention branch of `deepseek41.cpp:1120-1139`, `co
 
 - Updated `PASSDOWN-decode.md` with Commit 32 (`be59d3734`) measurements, single-turn `run_t1_exp.sh` benchmark commands, Fix #2 (`fattn-mma-f16.cuh:90` `DKQ=512, DV=512, ncols=64` tuning + `V_is_K_view`) handoff, and full backlog of remaining potential optimizations (38x `k_all` concat, empty CPU-split overhead, dense `MUL_MAT` HBM3e utilization, empty `use_2p` Pass 2, and `dspark` IQ2 quant / variable-`k` graph capture / default `n_max`).
 
+---
+
+## Commit 34: Tune `DKQ=512, DV=512` Ampere/Blackwell MMA FlashAttention and enable `V_is_K_view` (`ggml/src/ggml-cuda/fattn-mma-f16.cuh`)
+
+### Problem
+In `ggml_cuda_fattn_mma_get_config_ampere` (`fattn-mma-f16.cuh:87-90`, used by RTX 5090 `sm_120`), all `(512, 512)` MMA FlashAttention configs used `nbatch_K2=128, nbatch_V2=128, Q_in_reg=false` and `V_is_K_view` was hardcoded to `DKQ == 576` (`fattn-mma-f16.cuh:2255`). Because DSV41 MLA passes `V == K` (`k_all`) for both decode (`gather` path -> `ncols1=1, ncols2=8`, `ncols=8`) and prefill (`use_kv_rows` path -> `ncols1=8, ncols2=8`, `ncols=64`), both kernels reloaded the entire 512-dim KV rows twice from HBM3e and reloaded `Q` from shared memory on every tile. Testing `nstages=2, Q_in_reg=true` on `(512, 512, 64)` regressed prefill (`-3.3%`) due to register spilling (`128 Q_B + 128 VKQ_C = 256` regs/thread > 255).
+
+### Changes
+- `ggml/src/ggml-cuda/fattn-mma-f16.cuh`:
+  - Updated Ampere/Blackwell `(512, 512)` configs to `nbatch_K2=256, nbatch_V2=256` (full 512-dim K tile in smem so `V_is_K_view` reuses 100% of K for V with zero V global loads):
+    - `ncols=8`: `nthreads=64, occupancy=3, nbatch_fa=32, nbatch_K2=256, nbatch_V2=256, nstages=1, Q_in_reg=true` (`32.9 KiB` smem -> 3 blocks/SM, 128 regs/thread, zero spills).
+    - `ncols=16`: `nthreads=128, occupancy=2, nbatch_fa=32, nbatch_K2=256, nbatch_V2=256, nstages=1, Q_in_reg=true`.
+    - `ncols=32`: `nthreads=256, occupancy=2, nbatch_fa=32, nbatch_K2=256, nbatch_V2=256, nstages=1, Q_in_reg=true`.
+    - `ncols=64`: `nthreads=256, occupancy=1, nbatch_fa=32, nbatch_K2=256, nbatch_V2=256, nstages=1, Q_in_reg=false` (`99.97 KiB` smem for `ncols1=8, ncols2=8`, zero register spills).
+  - In `ggml_cuda_flash_attn_ext_mma_f16_case`, deduplicated the non-sparse dispatch and enabled `V_is_K_view=true` at runtime for `DKQ == 512 && DV == 512 && type_K == type_V` when `nstages <= 1` and `V` aliases `K` (`V == K` or same data pointer and strides).
+
+### Measurements (RTX 5090, realistic single-turn T1, GPU-resident `dspark_exp_q2k`, `17,164 MiB` cache)
+- CUDA per-op profile (`GGML_CUDA_PROF_OPS=2`, `req_50k.json`, `k=6`, `cs=0.0`, `41 splits`):
+  - Decode `FLASH_ATTN_EXT`: `3.14 -> 1.95 ms/41-splits` (`148.1 -> 91.5 us/call`, `5.92 -> 3.66 ms/target-step`, `-38.2%` / `1.62x` faster, `-2.26 ms/step`).
+  - Prefill `FLASH_ATTN_EXT`: `53.90 -> 38.46 ms/41-splits` (`3.31 -> 2.15 ms/layer`, `1.54x` faster).
+- `req_32k.json` T1 (28.5k ctx, 512 tok, `n_max=5`, `p_min=0.55`, `cs=0.45`): `41.69 t/s` (`mean_acc=3.54`, `copy_wt=21.22-21.61 ms/step` vs `24.15 ms/step`) and `41.15 t/s` (`mean_acc=3.52`) vs `41.16 t/s` (`mean_acc=3.64`) pre-Fix-#2 (~3.3-4.1% faster per verify step).
+- `req_50k.json` T1 (43.6k ctx, `n_max=5`, `p_min=0.55`, `cs=0.45`): prefill `pp=43559` improved `1976.3 -> 2075.9 t/s` (`+5.0%`, `-1.06 s`); note greedy decode ended at 107 tokens (`mean_acc=4.08`, `32.17 t/s`) vs 146 tokens (`mean_acc=4.39`) due to fp16 K-reduction order shift (`nbatch_K2: 128 -> 256`).
+- Parity (`req_50k.json`, 41,565 tok, greedy 64 tok): `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.102183`, `mean_lp_diff=0.003423` (`pp=3373.6-3402.9 t/s`, `tg=21.40-22.43 t/s`).
+
 
 
 
