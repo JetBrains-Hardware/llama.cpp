@@ -4534,9 +4534,63 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                static const bool prof_ops = [] {
+                    const char * e = getenv("GGML_CUDA_PROF_OPS");
+                    return e != nullptr && atoi(e) != 0;
+                }();
+                struct cuda_prof_state {
+                    double op_ms[GGML_OP_COUNT] = {};
+                    int64_t op_cnt[GGML_OP_COUNT] = {};
+                    double split_gap_ms = 0.0;
+                    int64_t n_splits = 0;
+                    int64_t last_split_end_us = 0;
+                };
+                static thread_local cuda_prof_state prof;
+                const bool do_prof = prof_ops && !use_cuda_graph && !is_concurrent_event_active;
+                if (do_prof && i == 0) {
+                    const int64_t now_us = ggml_time_us();
+                    if (prof.last_split_end_us > 0 && now_us - prof.last_split_end_us > 100000) {
+                        double sum = 0.0;
+                        for (int op = 0; op < GGML_OP_COUNT; ++op) sum += prof.op_ms[op];
+                        if (sum > 500.0) {
+                            GGML_LOG_INFO("=== CUDA_PROF_OPS (ubatch): gpu_sum=%.1f ms | inter_split=%.1f ms (splits=%lld) ===\n",
+                                sum, prof.split_gap_ms, (long long) prof.n_splits);
+                            std::vector<std::pair<double, int>> sorted;
+                            for (int op = 0; op < GGML_OP_COUNT; ++op) {
+                                if (prof.op_cnt[op] > 0) sorted.push_back({prof.op_ms[op], op});
+                            }
+                            std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                            for (size_t k = 0; k < std::min<size_t>(sorted.size(), 12); ++k) {
+                                int op = sorted[k].second;
+                                GGML_LOG_INFO("  %-20s : %8.1f ms (%5.1f%%) | cnt=%lld\n",
+                                    ggml_op_name((enum ggml_op) op), prof.op_ms[op], 100.0 * prof.op_ms[op] / std::max(sum, 1e-6),
+                                    (long long) prof.op_cnt[op]);
+                            }
+                        }
+                        memset(prof.op_ms, 0, sizeof(prof.op_ms));
+                        memset(prof.op_cnt, 0, sizeof(prof.op_cnt));
+                        prof.split_gap_ms = 0.0;
+                        prof.n_splits = 0;
+                    } else if (prof.last_split_end_us > 0) {
+                        prof.split_gap_ms += (now_us - prof.last_split_end_us) / 1000.0;
+                    }
+                    prof.n_splits++;
+                }
+
                 src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
+                int64_t t_op0 = 0;
+                if (do_prof && !ggml_cuda_is_view_or_noop(node)) {
+                    cudaStreamSynchronize(cuda_ctx->stream());
+                    t_op0 = ggml_time_us();
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 src1_cache.enabled = false;
+                if (do_prof && !ggml_cuda_is_view_or_noop(node)) {
+                    cudaStreamSynchronize(cuda_ctx->stream());
+                    prof.op_ms[node->op] += (ggml_time_us() - t_op0) / 1000.0;
+                    prof.op_cnt[node->op]++;
+                    prof.last_split_end_us = ggml_time_us();
+                }
                 src1_cache.invalidate_if_written(node);
                 src1_cache.produce = nullptr;
                 src1_cache.fresh   = false;

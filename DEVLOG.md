@@ -296,6 +296,18 @@ Per-op CUDA profiling showed `LIGHTNING_INDEXER` was the #1 GPU bottleneck at lo
   - Overall 441,521 tok: `184.32 s (2,395.4 tok/s)` -> **`167.10 s (2,642.2 tok/s)`** (**-17.2 s**; **2.47x faster** than the `411.9 s` baseline!).
   - Per-ubatch curve: `3,677 tok/s` (32k) -> `2,714` (128k) -> `2,439` (192k) -> `2,354` (256k) -> `2,156` (320k) -> `2,051` (384k) -> **`2,320 tok/s` (416k)** (`compute` at 416k dropped from `8,626 ms` -> **`6,944 ms`**!).
 
+---
+
+## Commit 14: Opt-in per-op CUDA prefill profiler (`GGML_CUDA_PROF_OPS=1`) (`ggml/src/ggml-cuda/ggml-cuda.cu`)
+
+### Purpose
+Provide a zero-overhead-when-disabled per-op CUDA timing breakdown across non-graph prefill ubatches (`--log-verbosity 4`) to identify remaining GPU compute and HBM bottlenecks at long context without external `nsys`.
+
+### Changes
+- In `ggml/src/ggml-cuda/ggml-cuda.cu`, gated on `GGML_CUDA_PROF_OPS=1` (and `!use_cuda_graph && !is_concurrent_event_active`), synchronize around each non-noop op, accumulate per-`ggml_op` GPU time + inter-split wall time, and print the top 12 ops at each ubatch boundary (`> 100 ms` gap).
+- Verified 1-ubatch breakdown at ~176k context (pre-Commit 12/13): `LIGHTNING_INDEXER` 31.5% (`1,413 ms`), `MUL_MAT_ID` 17.4% (`783 ms`), `FLASH_ATTN_EXT` 17.2% (`772 ms`), `CONCAT` 10.1% (`456 ms`), `MUL_MAT` 9.7% (`435 ms`), `TOP_K` 4.1% (`184 ms`).
+
+
 
 
 
