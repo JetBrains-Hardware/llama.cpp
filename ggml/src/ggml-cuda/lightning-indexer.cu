@@ -66,6 +66,21 @@ static __global__ void lightning_indexer_kernel_mma(
 
     const int start_kv = blockIdx.x * K_VECS_PER_BLOCK;
 
+    if (m_range) {
+        const char    * m_base = M + i_batch*nbm1 + (i_stream%nem3)*nbm3;
+        const int32_t * r      = (const int32_t *) m_base;
+        if (start_kv >= r[1] || start_kv + K_VECS_PER_BLOCK <= r[0]) {
+            float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+            for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
+                const int i_kv = start_kv + i_kv_local;
+                if (i_kv < n_kv) {
+                    dst_base[i_kv] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+
     const char  * q_base = (const char  *)                 Q + i_batch*nbq2 + i_stream*nbq3;
     const float * w_base = (const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3);
 
@@ -802,7 +817,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     } else if (n_embd == 128 && n_head == 32) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
-            constexpr int K_VECS_PER_BLOCK = 32;
+            constexpr int K_VECS_PER_BLOCK = 64;
             constexpr int WARPS_PER_BLOCK  = 4;
 
             dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);

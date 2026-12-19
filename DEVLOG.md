@@ -255,6 +255,28 @@ With `deepseek41.attention.indexer.candidate_block_size = 8`, `cand_pin` (`F32 [
   - **Overall 441,521 tok:** **`2,306.7 tok/s` (`191.41 s` = 3m 11s)** — **2.15x faster** than the `ub=2048` baseline (`1,071.9 tok/s`, `411.9 s`).
   - Per-ubatch curve: `3,372 tok/s` (32k) -> `2,682` (64k) -> `2,518` (128k) -> `2,176` (192k) -> `2,035` (256k) -> `1,862` (320k) -> `1,874` (416k).
 
+---
+
+## Commit 12: Fused `ggml_top_k_mask_range_prefix` (eliminates mask `CONCAT`) + `K_VECS=64` & early `m_range` skip in `lightning_indexer_kernel_mma` (`ggml`, `src/models/deepseek41.cpp`)
+
+### Problem
+Per-op CUDA profiling at ~176k context (`ub=16384`) showed the top 3 GPU bottlenecks were:
+1. `LIGHTNING_INDEXER` (`31.5%`, `1,413 ms` at 176k; `lightning_indexer_kernel_mma` used `K_VECS_PER_BLOCK=32` with `WARPS_PER_BLOCK=4` leaving 2/4 warps idle during MMA, and computed masked-out causal blocks).
+2. `FLASH_ATTN_EXT` (`17.2%`, `772 ms`).
+3. `CONCAT` (`10.1%`, `456 ms` at 176k -> ~`1,000 ms` at 440k) from `ggml_concat(rm_c, sel_mask, 0)` copying the entire `[n_raw + n_comp, nc]` mask across 38 layers.
+
+### Changes
+- Added `ggml_top_k_mask_range_prefix()` (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cuda/top-k-mask.cu`) and wired it in `src/models/deepseek41.cpp` so `rm_c` and `sel_mask` are written into `[n_raw + n_comp, nc]` in a single kernel launch, eliminating `ggml_concat(rm_c, sel_mask, 0)`.
+- In `ggml/src/ggml-cuda/lightning-indexer.cu`, increased `K_VECS_PER_BLOCK` from `32 -> 64` for `n_head=32` (`N_KV_TILES=4 == WARPS_PER_BLOCK`, 100% warp utilization) and added an early causal range skip when `m_range` is true.
+
+### Parity & Measurements
+- **Bit-exact parity (`req_50k.json`, 41,565 tok, `-c 65536 -ub 16384`, greedy 64 tok):**
+  - `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.000000`, `mean_lp_diff=0.000000`.
+- **512k context prefill (`441,521` tokens, `-c 524288 -b 65536 -ub 16384`, `--ctx-checkpoints 0`):**
+  - `CUDA0` compute buffer: `13,168 MiB -> 12,935 MiB`.
+  - Overall 441,521 tok: `191.41 s (2,306.7 tok/s)` -> **`184.32 s (2,395.4 tok/s)`** (**-7.1 s**; `3,632 tok/s` at 32k, `2,128` at 256k, `1,802` at 384k, `1,951` at 416k).
+
+
 
 
 

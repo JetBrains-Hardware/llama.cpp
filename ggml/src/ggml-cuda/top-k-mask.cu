@@ -7,11 +7,12 @@
 // one block per row (or per column range of a long row): fill the row with -inf, then copy the mask cells of the live picks and the extra cells
 template <typename T, bool m_range>
 static __global__ void top_k_mask_kernel(
-        const void * mask_ptr, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
-        const int64_t n_kv, const int64_t ne1, const int64_t ne2,
+        const void * mask_ptr, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, const T * prefix, T * dst,
+        const int64_t n_kv, const int64_t n_prefix, const int64_t ne1, const int64_t ne2,
         const int64_t m1, const int64_t m2, const int64_t m3,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
         const int64_t sm1, const int64_t sm2, const int64_t sm3,
+        const int64_t sp1, const int64_t sp2, const int64_t sp3,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
@@ -31,6 +32,7 @@ static __global__ void top_k_mask_kernel(
 
     const T       * mask_row   = m_range ? nullptr : ((const T *) mask_ptr) + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3;
     const int32_t * range_row  = m_range ? ((const int32_t *) mask_ptr) + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3 : nullptr;
+    const T       * prefix_row = prefix  ? prefix + i1*sp1 + i2*sp2 + i3*sp3 : nullptr;
     T             * dst_row    = dst   + i1*sd1 + i2*sd2 + i3*sd3;
     const int32_t * top_k_row  = top_k + i1*sk1 + i2*sk2 + i3*sk3;
 
@@ -55,12 +57,24 @@ static __global__ void top_k_mask_kernel(
             fill[j] = ninf;
         }
         const int4 fill4 = *(const int4 *) fill;
-        for (int64_t i = c0/nv + threadIdx.x; i < c1/nv; i += blockDim.x) {
+        const int64_t f0 = c0 < n_prefix ? n_prefix : c0;
+        const int64_t f0_aligned = (f0 + nv - 1)/nv*nv;
+        for (int64_t i = f0 + threadIdx.x; i < min(f0_aligned, c1); i += blockDim.x) {
+            dst_row[i] = ninf;
+        }
+        for (int64_t i = f0_aligned/nv + threadIdx.x; i < c1/nv; i += blockDim.x) {
             ((int4 *) dst_row)[i] = fill4;
         }
     } else {
-        for (int64_t i = c0 + threadIdx.x; i < c1; i += blockDim.x) {
+        const int64_t f0 = c0 < n_prefix ? n_prefix : c0;
+        for (int64_t i = f0 + threadIdx.x; i < c1; i += blockDim.x) {
             dst_row[i] = ninf;
+        }
+    }
+    if (prefix_row && c0 < n_prefix) {
+        const int64_t p_end = c1 < n_prefix ? c1 : n_prefix;
+        for (int64_t i = c0 + threadIdx.x; i < p_end; i += blockDim.x) {
+            dst_row[i] = prefix_row[i];
         }
     }
 
@@ -70,8 +84,9 @@ static __global__ void top_k_mask_kernel(
     for (int64_t i = threadIdx.x; i < n_top + n_extra; i += blockDim.x) {
         if (i >= n_top) {
             const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
-            if (c >= c0 && c < c1) {
-                dst_row[c] = read_mask(c);
+            const int64_t dc = n_prefix + c;
+            if (dc >= c0 && dc < c1) {
+                dst_row[dc] = read_mask(c);
             }
             continue;
         }
@@ -84,15 +99,17 @@ static __global__ void top_k_mask_kernel(
             continue;
         }
         if (!blocks) {
-            if (p >= c0 && p < c1) {
-                dst_row[p] = read_mask(p);
+            const int64_t dp = n_prefix + p;
+            if (dp >= c0 && dp < c1) {
+                dst_row[dp] = read_mask(p);
             }
             continue;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k*sb0 + p*sb1];
-            if (c >= c0 && c < c1) {
-                dst_row[c] = read_mask(c);
+            const int64_t dc = n_prefix + c;
+            if (dc >= c0 && dc < c1) {
+                dst_row[dc] = read_mask(c);
             }
         }
     }
@@ -103,12 +120,15 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
     const ggml_tensor * score  = dst->src[2];
-    const ggml_tensor * blocks = dst->src[3];
+    const bool          has_prefix = dst->src[3] != nullptr && dst->src[3]->type == dst->type;
+    const ggml_tensor * blocks = has_prefix ? nullptr : dst->src[3];
+    const ggml_tensor * prefix = has_prefix ? dst->src[3] : nullptr;
     const ggml_tensor * extra  = dst->src[4];
 
-    const bool    m_range = mask->type == GGML_TYPE_I32;
-    const int64_t n_kv    = dst->ne[0];
-    const size_t  sm_elem = m_range ? sizeof(int32_t) : sizeof(T);
+    const bool    m_range  = mask->type == GGML_TYPE_I32;
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_prefix = prefix ? prefix->ne[0] : 0;
+    const size_t  sm_elem  = m_range ? sizeof(int32_t) : sizeof(T);
 
     GGML_ASSERT(dst->nb[0] == sizeof(T) && mask->nb[0] == sm_elem);
     GGML_ASSERT(dst->nb[1] % sizeof(T) == 0 && mask->nb[1] % sm_elem == 0);
@@ -118,7 +138,7 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         dst->nb[1] % sizeof(int4) == 0 && dst->nb[2] % sizeof(int4) == 0 && dst->nb[3] % sizeof(int4) == 0 &&
         (uintptr_t) dst->data % sizeof(int4) == 0;
 
-    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+    const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : (n_kv - n_prefix);
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
@@ -144,11 +164,13 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 score  ? (const float   *) score->data  : nullptr,
                 blocks ? (const int32_t *) blocks->data : nullptr,
                 extra  ? (const int32_t *) extra->data  : nullptr,
+                prefix ? (const T       *) prefix->data : nullptr,
                 (T *) dst->data,
-                n_kv, dst->ne[1], dst->ne[2],
+                n_kv, n_prefix, dst->ne[1], dst->ne[2],
                 mask->ne[1], mask->ne[2], mask->ne[3],
                 top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
                 mask->nb[1]/sm_elem, mask->nb[2]/sm_elem, mask->nb[3]/sm_elem,
+                prefix ? prefix->nb[1]/sizeof(T) : 0, prefix ? prefix->nb[2]/sizeof(T) : 0, prefix ? prefix->nb[3]/sizeof(T) : 0,
                 dst->nb[1]/sizeof(T),  dst->nb[2]/sizeof(T),  dst->nb[3]/sizeof(T),
                 top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
                 score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
@@ -161,11 +183,13 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 score  ? (const float   *) score->data  : nullptr,
                 blocks ? (const int32_t *) blocks->data : nullptr,
                 extra  ? (const int32_t *) extra->data  : nullptr,
+                prefix ? (const T       *) prefix->data : nullptr,
                 (T *) dst->data,
-                n_kv, dst->ne[1], dst->ne[2],
+                n_kv, n_prefix, dst->ne[1], dst->ne[2],
                 mask->ne[1], mask->ne[2], mask->ne[3],
                 top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
                 mask->nb[1]/sm_elem, mask->nb[2]/sm_elem, mask->nb[3]/sm_elem,
+                prefix ? prefix->nb[1]/sizeof(T) : 0, prefix ? prefix->nb[2]/sizeof(T) : 0, prefix ? prefix->nb[3]/sizeof(T) : 0,
                 dst->nb[1]/sizeof(T),  dst->nb[2]/sizeof(T),  dst->nb[3]/sizeof(T),
                 top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
                 score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,

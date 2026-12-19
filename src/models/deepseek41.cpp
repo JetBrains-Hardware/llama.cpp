@@ -1135,16 +1135,19 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             const int64_t q_chunk  = (n_stream == 1 && nt * n_cols > (INT64_C(1) << 28))
                 ? std::max<int64_t>(512, ((INT64_C(1) << 28) / std::max<int64_t>(1, n_cols)) & ~INT64_C(63))
                 : nt;
-            auto make_sel_mask = [&](ggml_tensor * cm, ggml_tensor * tk) -> ggml_tensor * {
-                if (cm->type == GGML_TYPE_I32) {
+            auto make_kq_mask = [&](ggml_tensor * rm, ggml_tensor * cm, ggml_tensor * tk) -> ggml_tensor * {
+                if (cm->type == GGML_TYPE_I32 && rm->type == GGML_TYPE_F16 &&
+                        rm->ne[1] == cm->ne[1] && rm->ne[2] == cm->ne[2] && rm->ne[3] == cm->ne[3]) {
                     ggml_tensor * tk4 = ggml_reshape_4d(ctx0, tk, tk->ne[0], cm->ne[1], cm->ne[2], cm->ne[3]);
-                    return ggml_top_k_mask_range(ctx0, cm, tk4, n_comp, GGML_TYPE_F16);
+                    return ggml_top_k_mask_range_prefix(ctx0, cm, tk4, rm, n_comp, GGML_TYPE_F16);
                 }
-                return build_top_k_mask(cm, tk, "comp_top_k_mask", il);
+                ggml_tensor * sel_mask = cm->type == GGML_TYPE_I32
+                    ? ggml_top_k_mask_range(ctx0, cm, ggml_reshape_4d(ctx0, tk, tk->ne[0], cm->ne[1], cm->ne[2], cm->ne[3]), n_comp, GGML_TYPE_F16)
+                    : build_top_k_mask(cm, tk, "comp_top_k_mask", il);
+                return ggml_concat(ctx0, rm, sel_mask, 0);
             };
             if (q_chunk >= nt) {
-                ggml_tensor * sel_mask = make_sel_mask(ci.kq_mask, top_k);
-                ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
+                ggml_tensor * kq_mask = make_kq_mask(raw_mask, ci.kq_mask, top_k);
                 cb(kq_mask, "comp_kq_mask", il);
 
                 out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
@@ -1152,13 +1155,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 std::vector<ggml_tensor *> out_parts;
                 for (int64_t t0 = 0; t0 < nt; t0 += q_chunk) {
                     const int64_t nc = std::min(q_chunk, nt - t0);
-                    ggml_tensor * qc       = ggml_view_3d(ctx0, q, n_embd_head, n_head, nc, q->nb[1], q->nb[2], t0*q->nb[2]);
-                    ggml_tensor * rm_c     = ggml_view_4d(ctx0, raw_mask,   raw_mask->ne[0],   nc, 1, 1, raw_mask->nb[1],   raw_mask->nb[2],   raw_mask->nb[3],   t0*raw_mask->nb[1]);
-                    ggml_tensor * cm_c     = ggml_view_4d(ctx0, ci.kq_mask, ci.kq_mask->ne[0], nc, 1, 1, ci.kq_mask->nb[1], ci.kq_mask->nb[2], ci.kq_mask->nb[3], t0*ci.kq_mask->nb[1]);
-                    ggml_tensor * tk_c     = ggml_view_4d(ctx0, top_k,      top_k->ne[0],      nc, 1, 1, top_k->nb[1],      top_k->nb[2],      top_k->nb[3],      t0*top_k->nb[1]);
-                    ggml_tensor * sel_mask = make_sel_mask(cm_c, tk_c);
-                    ggml_tensor * kq_mask  = ggml_concat(ctx0, rm_c, sel_mask, 0);
-                    ggml_tensor * out_c    = build_attn_mha(qc, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+                    ggml_tensor * qc      = ggml_view_3d(ctx0, q, n_embd_head, n_head, nc, q->nb[1], q->nb[2], t0*q->nb[2]);
+                    ggml_tensor * rm_c    = ggml_view_4d(ctx0, raw_mask,   raw_mask->ne[0],   nc, 1, 1, raw_mask->nb[1],   raw_mask->nb[2],   raw_mask->nb[3],   t0*raw_mask->nb[1]);
+                    ggml_tensor * cm_c    = ggml_view_4d(ctx0, ci.kq_mask, ci.kq_mask->ne[0], nc, 1, 1, ci.kq_mask->nb[1], ci.kq_mask->nb[2], ci.kq_mask->nb[3], t0*ci.kq_mask->nb[1]);
+                    ggml_tensor * tk_c    = ggml_view_4d(ctx0, top_k,      top_k->ne[0],      nc, 1, 1, top_k->nb[1],      top_k->nb[2],      top_k->nb[3],      t0*top_k->nb[1]);
+                    ggml_tensor * kq_mask = make_kq_mask(rm_c, cm_c, tk_c);
+                    ggml_tensor * out_c   = build_attn_mha(qc, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
                     ggml_tensor * out_c3   = ggml_reshape_3d(ctx0, out_c, n_embd_head, n_head, nc);
                     ggml_build_forward_expand(gf, out_c3);
                     out_parts.push_back(out_c3);
