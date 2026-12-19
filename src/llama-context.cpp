@@ -874,9 +874,12 @@ llama_context::llama_context(
             }
             if (const char * e_pb = getenv("LLAMA_MOE_CACHE_PREFILL_BORROW"); e_pb != nullptr && atoi(e_pb) != 0) {
                 moe_prefill_borrow = true;
+                if (getenv("GGML_SCHED_PREFETCH_EXPERTS") == nullptr) {
+                    prefetch_experts = true;
+                }
                 if (!model.no_alloc()) {
-                    LLAMA_LOG_INFO("%s: MoE cache: prefill VRAM borrow enabled (LLAMA_MOE_CACHE_PREFILL_BORROW=1, decode reserve <= 8 tokens, full ubatch=%u borrows cache VRAM)\n",
-                        __func__, cparams.n_ubatch);
+                    LLAMA_LOG_INFO("%s: MoE cache: prefill VRAM borrow enabled (LLAMA_MOE_CACHE_PREFILL_BORROW=1, decode reserve <= 8 tokens, full ubatch=%u borrows cache VRAM, prefetch_experts=%d)\n",
+                        __func__, cparams.n_ubatch, (int) prefetch_experts);
                 }
             }
         }

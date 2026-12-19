@@ -89,4 +89,27 @@ Resident `llama-server` on port 8795 (`UD-IQ2_XXS` + `dspark-Q8_0`, `n_max=4`, `
 | **`req_50k` prefill (41,564 tok)** | *(OOM at ub=2048 without borrow)* | **770.4 tok/s** (53.95 s) | | |
 | **`req_50k` post-prefill decode (121 tok)** | | **43.28 tok/s** (22.9 ms/tok) | | 93/108 (86.1%) |
 
+---
+
+## Commit 4: Auto-enable async expert prefetch (`prefetch_experts`) under prefill VRAM borrow (`src/llama-context.cpp`)
+
+### Problem
+Measured raw H2D PCIe 5.0 x16 ceiling on RTX 5090 + 9950X3D (`pcie_bw.cu`): `57.23 GB/s` (`cudaHostAlloc`), `56.80 GB/s` (`cudaHostRegister`, 512 MiB), `55.83 GB/s` (4 MiB), `17.81 GB/s` (pageable).
+However, `nvidia-smi dmon -s put` during 41.5k prefill (`ub=8192`) showed GPU power at only 200-250 W, `mem=8-15%`, and `GGML_SCHED_PREFETCH=0` gave the exact same time as `GGML_SCHED_PREFETCH=1` (`33.02 s` vs `32.98 s`). Root cause: `llama_context` defaults `prefetch_experts = false` unless `GGML_SCHED_PREFETCH_EXPERTS=1`, so `sched_copy_all_experts()` returned `false` and forced `GGML_BACKEND_SCHED_PREFETCH_SYNC` (serializing all 120 expert H2D uploads with GPU compute).
+
+### Changes
+- When `LLAMA_MOE_CACHE_PREFILL_BORROW=1` is enabled and `GGML_SCHED_PREFETCH_EXPERTS` is unset, automatically set `prefetch_experts = true` so `ggml_backend_sched` overlaps expert H2D prefetch with GPU compute across the borrowed prefill VRAM.
+
+### Measurements (`req_50k.json`, 41,565 tokens, `UD-IQ2_XXS` + `dspark-Q8_0`, `-c 65536 -fit off -cmoe --moe-cache-mib 14500`, `PIN_FRAC=0.82`, `DOWN_DMA=1`, `PREFILL_BORROW=1`, `cpu_share=0.35`)
+
+| Config | Prefill Compute Buf | 41.5k Prefill | Time | GPU Power / Peak Real PCIe | Post-41.5k Decode |
+|---|---:|---:|---:|---|---:|
+| `ub=2048` (sync) | 3,715 MiB | 770.4 tok/s | 53.95 s | | 43.3 tok/s |
+| `ub=4096` (sync) | 4,648 MiB | 1,008.4 tok/s | 41.22 s | | 40.4 tok/s |
+| `ub=8192` (sync, `PREFETCH_EXPERTS=0`) | 6,849 MiB | 1,260.3 tok/s | 32.98 s | 200-250 W / ~35 GB/s | 40.6 tok/s |
+| `ub=16384` (sync) | 12,825 MiB | 1,104.2 tok/s | 37.64 s | *(regresses)* | 26.8 tok/s |
+| `ub=8192` + `PREFETCH_EXPERTS=1`, `DEPTH=2` | ~7.9 GiB | 1,472.7 tok/s | 28.22 s | 350-430 W / ~51.3 GB/s (90% ceiling) | 40.6 tok/s |
+| **`ub=8192` + `PREFETCH_EXPERTS=1`, `DEPTH=4`** | ~9.5 GiB | **1,574.4 tok/s** | **26.40 s** | **+25% vs sync, 2.04x vs ub=2048** | **40.3 tok/s** |
+
+
 
