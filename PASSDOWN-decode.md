@@ -4,9 +4,9 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
-  - `HEAD` (Commit 48) - `docs : update PASSDOWN-decode.md with Commit 47 prefill-prepared MoE cache results`
+  - `HEAD` (Commit 49) - `docs : update PASSDOWN-decode.md with post-Commit-47 bottleneck re-audit handoff`
+  - `9b03c3f6e` - `docs : update PASSDOWN-decode.md with Commit 47 prefill-prepared MoE cache results` (Commit 48)
   - `06076ad78` - `moe-cache : prefill-prepared cache seeding and balanced cold-start CPU share` (Commit 47)
-  - `0171da59b` - `docs : update PASSDOWN-decode.md with Commit 45 slack-aware prefetch and prefill-seeding handoff` (Commit 46)
   - `4f78d5dcd` - `moe-cache : add slack-aware per-layer prefetch budgeting for CPU predictor` (Commit 45)
   - `6b8b965a4` - `docs : add PREFETCH-DMA-AUDIT-decode.md (Head-vs-Tail, WDDM overlap, DDR5 utilization)` (Commit 44)
   - `9441774ff` - `docs : update PASSDOWN-decode.md with Commit 41-42 results and L-2/PCIe handoff` (Commit 43)
@@ -190,7 +190,17 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - `req_32k.json` T1 (512 tok @ 28.5k ctx): Baseline `45.24 / 46.46` (interleaved mean `45.85 t/s`, `11.15 s`, `n=50 copy_wt=28.52`, `n=100=64.19 ms`, `hit=70.6%`, `up_tot=155,123 MiB`) vs **Default (`FILL=0.10, CS=0.25`) `46.78 / 46.06`** (interleaved mean **`46.42 t/s`**, `11.01 s`, `+1.2%`; `n=50 copy_wt=24.68 ms`, **`n=100=57.53 ms` (`-10.4%`)**, **`hit=71.2%` (`+0.6 pp`)**, `-611` misses, `-7.3 GiB` PCIe, `wall=25.47 s`).
   - Parity (`check_compact_parity.py`): **`64/64` exact** for both `LLAMA_MOE_CPU_PF=0` (`max_lp_diff=0.081178`) and `LLAMA_MOE_CPU_PF=1` (`max_lp_diff=0.101094`).
 
-### Remaining Backlog (Prioritized)
+### Next Session Focus: Full Bottleneck Re-Audit (100% VRAM-Hit Floor + PCIe/DDR5 Non-Saturation)
+After Commits 32-47, two fundamental questions need a fresh, end-to-end ground-truth audit on realistic single-turn T1 (`req_32k.json` T1 and `req_50k.json` T1):
+1. **Why is decode STILL far from RTX 5090's HBM3e (`1,792 GB/s`) / compute (`0.19 ms/step`) roofline even when pretending 100% of experts are in VRAM (zero PCIe misses, zero CPU experts)?**
+   - Note: `LLAMA_MOE_FORCE_HIT=1` was a temporary diagnostic hack from pre-Commit-34 and is NOT currently in `src/llama-moe-cache.cpp`. Re-introduce a temporary, cleanly revertable diagnostic mode (skipping misses / forcing every selected expert to map to an existing resident slot with 0 PCIe fills and 0 CPU experts -- plus optionally comparing vs skipping non-resident experts to isolate MoE GEMM vs dense/attn/glue/host overhead).
+   - Measure the post-Commit-47 **100% VRAM-hit floor** at `k=1` (no drafter) and `k=1..6` (with `dspark_exp_iq2xxs.gguf`), both `--moe-cache-cpu-share 0.0` (41 splits) and `0.45` (121 splits), with BOTH `LLAMA_DSV41_PROF_DECODE=1` (CUDA graphs ON) and `GGML_CUDA_PROF_OPS=2` (per-op GPU kernel timings).
+   - Account for EVERY millisecond of the remaining gap between actual GPU step time and the `~7.3 ms` HBM3e roofline: dense `MUL_MAT` (`Q8_0`/`Q6_K`/`Q5_K`/`F32`), `MUL_MAT_ID` (cached experts + 2-pass overhead), `FLASH_ATTN_EXT` (`k=1..6`), glue ops (`CONCAT`, `CONT`, `ADD`, `GET_ROWS`, `HC`, norms/RoPE), empty CPU-split / scheduler / `moe_copy` host-sync (`sel` D2H) overhead, CUDA graph launch/capture/direct ratio, and `dspark` draft overhead.
+2. **Why is PCIe / DDR5 STILL not saturated during real single-turn T1 decode (`LLAMA_MOE_FORCE_HIT=0`, post-Commit 47)?**
+   - Re-measure per-step PCIe H2D duty cycle, active-window DDR5 BW, and full-step average DDR5 BW (`68.5 GB/s` ceiling) post-Commit-47 (with `LLAMA_MOE_CPU_PF=0` and `1`), and map EVERY idle-PCIe / idle-DDR5 gap on the per-layer timeline (`Attention + Router + HC`, `sel` D2H sync, Pass-1 vs `dma.queue` WDDM serialization, `gpu_launch`, `copy_inp`, `dspark` draft).
+   - Synthesize a ranked, quantified action plan showing which concrete changes close (a) the **GPU-resident floor** (which directly shrinks the `0 GB/s` DDR5 serial windows too!) and (b) **PCIe/DDR5 saturation** during real T1 decode.
+
+### Remaining Backlog (Prioritized, to be re-ranked by the audit above)
 - **#4:** Eliminate 38x `k_all = ggml_concat(raw_k, comp_k, 2)` copy (`~2.0 ms/step` at `k=6`, `+0.8 to +1.1 t/s`).
 - **#5:** Skip empty CPU splits at scheduler level (`cpu_experts.empty()`, `+0.3 to +0.7 t/s` cold T1, bigger at high hit rates).
 - **#6:** Skip empty Pass 2 in `use_2p` (`fills.empty()`, `+0.1 to +0.3 t/s`).

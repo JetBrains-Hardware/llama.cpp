@@ -796,6 +796,12 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
 
 - Recorded Commit 47 (`06076ad78`, prefill-prepared MoE cache seeding + balanced `0.25` cold-start CPU share) verified single-turn T1 measurements on `req_50k.json` and `req_32k.json`, fill-ratio trade-offs (`0% / 10% / 25% / 50% / 75% / 100%`), `64/64` parity results, and updated the remaining backlog.
 
+---
+
+## Commit 49: Update `PASSDOWN-decode.md` with post-Commit-47 bottleneck re-audit handoff (`PASSDOWN-decode.md`)
+
+- Added Next Session Focus for a full post-Commit-47 bottleneck re-audit covering both (1) the simulated 100%-VRAM-hit GPU floor vs RTX 5090 HBM3e/compute roofline and (2) why PCIe/DDR5 remains under-saturated during real single-turn T1 decode.
+
 
 
 
