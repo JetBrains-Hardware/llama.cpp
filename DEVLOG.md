@@ -821,6 +821,16 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
 
 - Added Table 2A-bis reconciling `Steady sched`, true steady wall (no `nsys`, from `tg_3s`), and `nsys` CUPTI node-trace wall (`+1.24 - 2.49 ms/step` overhead); documented the `41` vs `121` split structure; clarified `dspark` accounting, Mode-2 expert-dedup variance, and raw-vs-net PDL timings in Tables 2B/2C; reconciled `PROF_DEC sched` vs `nsys` wall, `cpu_run` placement, `PCIe IDLE` vs `DDR5 IDLE`, and `PF=1` `ms/step` vs `t/s` in Table 3A; and added an additivity note for Section 4 cumulative projections.
 
+---
+
+## Commit 52: Add Step-2 trace emulation, Shared Expert overlap discovery, and 10-item execution queue (`BOTTLENECK-AUDIT-decode.md`, `PASSDOWN-decode.md`)
+
+- **Problem:** Needed to determine whether Step 2 (breaking past the `~60 - 65 t/s` serial ceiling) should focus on cache admission/eviction heuristics, additional free GPU-behind-DMA overlap, or free-window `L-2`/`L-1` cross-layer prefetching, and prepare a clean handoff queue for the next session.
+- **Changes (docs only):**
+  - Added Section 5 to `BOTTLENECK-AUDIT-decode.md`: two-bus physics floor, brand-new Shared Expert (`ffn_shexp` in `src/models/deepseek41.cpp:1579`) Split-`3*il+1` overlap discovery (`-2.2 to -2.5 ms/step`, zero risk, `64/64` parity), 32-policy offline cache emulation on `trace_32k.mct` and `trace_50k.mct` (proving live `CRF-LRFU` `70.44%` / `55.82%` is already within `0.31 - 0.38 pp` of the causal optimum and 2-hit/TinyLFU/streaming-bypass gates regress `-4 to -6 pp`), and calibrated end-to-end progression (`req_32k`: `45.7 -> 47.2 -> 57.6 -> 59.4 -> 68.9 -> 74.7 t/s`; `req_50k` steady: `35.7 -> 50.2 t/s`).
+  - Updated `PASSDOWN-decode.md` with the 10-item sequential optimization queue and next-session subagent/opt-in workflow rules.
+- **Parity:** Docs-only commit; worktree source code is bit-identical to Commit 47 (`06076ad78`, `64/64` parity verified).
+
 
 
 

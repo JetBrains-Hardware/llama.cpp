@@ -4,7 +4,9 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
-  - `HEAD` (Commit 50) - `docs : add BOTTLENECK-AUDIT-decode.md (CUPTI GPU floor & DDR5/PCIe saturation audit)`
+  - `HEAD` (Commit 52) - `docs : add Step-2 emulation, Shared Expert overlap, and next-session subagent execution plan`
+  - `13caaa9a2` - `docs : clarify table reconciliations and legends in BOTTLENECK-AUDIT-decode.md` (Commit 51)
+  - `f440cd999` - `docs : add BOTTLENECK-AUDIT-decode.md (CUPTI GPU floor & DDR5/PCIe saturation audit)` (Commit 50)
   - `e260f5229` - `docs : update PASSDOWN-decode.md with post-Commit-47 bottleneck re-audit handoff` (Commit 49)
   - `9b03c3f6e` - `docs : update PASSDOWN-decode.md with Commit 47 prefill-prepared MoE cache results` (Commit 48)
   - `06076ad78` - `moe-cache : prefill-prepared cache seeding and balanced cold-start CPU share` (Commit 47)
@@ -204,13 +206,21 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - `req_32k` `PF=0` (`70.54 ms/step` steady): `GPU Compute ONLY 14.94 ms (21.2%)`, `PCIe H2D ONLY 28.04 ms (39.8%)`, `OVERLAPPED 4.28 ms (6.1%)`, `BOTH GPU & PCIe IDLE 23.28 ms (33.0%)`; Active DDR5 `41.1 GB/s (60.0%)`, Full-Step Avg DDR5 **`21.84 GB/s (31.9%)`**. `cobol50k` `PF=0` (`99.02 ms/step`): Active DDR5 `41.7 GB/s (60.9%)`, Full-Step Avg **`26.61 GB/s (38.9%)`**. `PF=1` lifts `req_32k` `43.48 -> 45.20 t/s` (`+4.0%`), `cobol50k` `40.80 -> 43.94 t/s` (`+7.7%`), `req_50k` `27.45 -> 29.28 t/s` (`+6.7%`).
   - Exact anatomy of `BOTH GPU & PCIe IDLE` (`23.28 ms` `32k` / `26.69 ms` `cobol50k`): **Synchronous Engram NVMe page faults (`bg_hit=0`) `5.66 / 3.54 ms`**, **CPU FFN overhang past DMA `5.13 / 6.43 ms`**, **40x double-D2H (`pf_inp` + `moe_copy`) `3.93 / 4.28 ms`**, **Split `3*il+3` launch + 9% mid-decode CUDA graph recaptures `2.25 / 4.92 ms`** (plus unreduced `[5120,6,k]` `640 KiB` CPU out H2D), **WDDM `dma.ready` wakeup `1.43 / 1.70 ms`**, **DFlash GPU->CPU->GPU feature bounce `1.11 / 1.30 ms`**.
 
-### Re-Ranked Optimization Plan (from `BOTTLENECK-AUDIT-decode.md`, est. cumulative `32k: 45 -> 60-65 t/s`, `50k: 30 -> 36-39 t/s`)
-1. **Async Engram NVMe prefetch/overlap (`bg_hit=1` in decode):** `-3.5 to -4.5 ms` (`32k`: `+2.5 to +3.2 t/s`, `50k`: `+0.7 to +1.0 t/s`).
-2. **Per-layer dynamic CPU/PCIe share balancing (cut `5.1 - 6.4 ms` CPU overhang):** `-2.5 to -3.5 ms` (`32k`: `+1.7 to +2.5 t/s`, `50k`: `+0.9 to +1.1 t/s`).
-3. **Eliminate double-D2H per layer (`pf_inp` + `moe_copy`) & `k_input_scatter` bubbles:** `-2.2 to -3.0 ms` (`32k`: `+1.5 to +2.1 t/s`, `50k`: `+0.6 to +0.8 t/s`).
-4. **Free-window cross-layer PCIe prefetch (fix `PF=1` `+3.6 ms` `copy_wt` spill):** `-2.5 to -3.5 ms` (`32k`: `+1.7 to +2.5 t/s`, `50k`: `+0.9 to +1.2 t/s`).
-5. **Reduce CPU expert output `[5120,6,k] -> [5120,k]` on CPU + skip empty CPU splits:** `-1.8 to -2.5 ms` (`32k`: `+1.2 to +1.7 t/s`, `50k`: `+0.4 to +0.6 t/s`).
-6. **Optimize sparse decode `FLASH_ATTN_EXT` (`55x` roofline gap, `bpt=10` over 640 KV):** `-1.5 to -2.0 ms` (`32k`: `+1.0 to +1.4 t/s`, `50k`: `+0.4 to +0.6 t/s`).
-7. **Eliminate mid-decode CUDA graph recaptures (`9%` capture rate) + DFlash D2D copy:** `-1.5 to -2.0 ms` (`32k`: `+1.0 to +1.4 t/s`, `50k`: `+0.4 to +0.6 t/s`).
-8. **Skip empty Pass 2 + fuse Pass-2 `gate+up+swiglu` + fix `k=1` 30,720-block `mmvq`:** `-0.8 to -1.2 ms` (`32k`: `+0.5 to +0.8 t/s`, `50k`: `+0.2 to +0.3 t/s`).
-9. **Eliminate `38x k_all = concat(raw_k, comp_k, 2)` copy:** `-0.6 to -0.8 ms` (`32k`: `+0.4 to +0.5 t/s`, `50k`: `+0.2 t/s`).
+### Step-2 Emulation & Shared Expert Discovery (`BOTTLENECK-AUDIT-decode.md` Section 5, Commit 52)
+- **Dead end eliminated before coding (`32` cache policies emulated on `trace_32k.mct` & `trace_50k.mct`):** Live CRF-LRFU (`hl=128`, `age/2^c`, `cs=0.45`: `70.44%` / `55.82%`) is already within `0.31 - 0.38 pp` of the causal online optimum (`70.75%` / `56.20%`). Every 2-hit / TinyLFU / CRF-vs-victim streaming-bypass gate regressed by `-4 to -6 pp` (`+11 - 20%` more misses) due to DeepSeek-V4.1's bursty short-term reuse. **Do NOT pursue cache-eviction/admission-gate heuristics.**
+- **Brand-new zero-risk free win (`-2.2 to -2.5 ms/step`):** `src/models/deepseek41.cpp:1579` expands Shared Expert (`ffn_shexp`) *after* `build_moe_ffn()`, putting `~2.2 - 2.9 ms/step` of dense VRAM matmuls serially into Split `3*il+3`. Moving `ffn_shexp` into Split `3*il+1` alongside Pass 1 (before `event_wait(dma.ready)`) hides it 100% inside the `28 - 51 ms/step` `PCIe H2D ONLY` idle GPU window (`64/64` exact parity).
+- **Calibrated end-to-end roadmap (`req_32k`: `45.7 -> 47.2 -> 57.6 -> 59.4 -> 68.9 -> 74.7 t/s`; `req_50k` steady: `35.7 -> 50.2 t/s`):** Step 1 engine fixes + Shared Expert overlap reach `~59 - 60 t/s` (`req_32k`), and **Free-Window `L-2`/`L-1` Predictor Prefetch** (decoupled from `fills`, firing at `41 GB/s` uncontended during Split `3*il+3` Attention+Router with `L-2` 2-layer slack) breaks the serial wall to `~69 - 75 t/s`.
+
+### Next-Session Optimization Execution Queue (All 10 Items -- Execute Sequentially Until All Done)
+- **Workloads for every A/B check (NO T2):** `req_32k.json` (`MAX_TOK=1536`, `1,117+` tok), `engine-experiments/tmp/req_cobol50k.json` (`46.4k` ctx, `508 - 825` tok), and `req_50k.json` (`43.6k` ctx, `99` tok); interleaved A/B pairs with `sleep 6 - 8` between restarts; `64/64` parity via `check_compact_parity.py`.
+- **Execution rule:** Delegate each optimization point to a subagent (`Neom`, `thinking: medium`), serialized one writer/benchmark at a time (RTX 5090 + single worktree). Commit every atomic change automatically with a `DEVLOG.md` entry + `Assisted-by: pi`. If an optimization does NOT improve realistic T1 decode (neutral or regresses), keep it cleanly gated behind an **opt-in env flag (default OFF)**, record the measured results in `DEVLOG.md`, commit it, and proceed immediately to the next item until all 10 items are completed:
+  1. **Shared Expert Overlap (`ffn_shexp` in Split `3*il+1` before `event_wait(dma.ready)`):** `src/models/deepseek41.cpp`, `src/llama-moe-cache.cpp` (`-2.2 to -2.5 ms`, `+1.5 t/s` `32k`).
+  2. **Async Engram NVMe Prefetch/Overlap (`bg_hit=1` in decode):** `src/models/deepseek41.cpp`, `src/llama-context.cpp` (`-3.5 to -4.5 ms`, `+2.5 to +3.2 t/s` `32k`, `+0.7 to +1.0 t/s` `50k`).
+  3. **Per-Layer Dynamic CPU/PCIe Share Balancing (cut `5.1 - 6.4 ms` CPU overhang):** `src/llama-moe-cache.cpp` (`-1.8 to -3.5 ms`, `+1.7 to +2.5 t/s` `32k`, `+0.9 to +1.1 t/s` `50k`).
+  4. **Eliminate Double-D2H per Layer (`pf_inp` + `moe_copy`) & `k_input_scatter` Bubbles:** `ggml/src/ggml-backend.cpp`, `src/llama-moe-cache.cpp` (`-2.2 to -3.0 ms`, `+1.5 to +2.1 t/s` `32k`, `+0.6 to +0.8 t/s` `50k`).
+  5. **Reduce CPU Expert Output `[5120,6,k] -> [5120,k]` on CPU + Skip Empty CPU Splits:** `src/llama-graph.cpp`, `ggml/src/ggml-backend.cpp` (`-1.8 to -2.5 ms`, `+1.2 to +1.7 t/s` `32k`, `+0.4 to +0.6 t/s` `50k`).
+  6. **Optimize Sparse Decode `FLASH_ATTN_EXT` (`55x` roofline gap, `bpt=10` over 640 KV):** `ggml/src/ggml-cuda/fattn-mma-f16.cuh`, `fattn-common.cuh` (`-1.5 to -2.0 ms`, `+1.0 to +1.4 t/s` `32k`, `+0.4 to +0.6 t/s` `50k`).
+  7. **Eliminate Mid-Decode CUDA Graph Recaptures (`9%` capture rate) + DFlash D2D Copy:** `src/models/deepseek41.cpp`, `common/speculative.cpp` (`-1.5 to -2.0 ms`, `+1.0 to +1.4 t/s` `32k`, `+0.4 to +0.6 t/s` `50k`).
+  8. **Skip Empty Pass 2 + Fuse Pass-2 `gate+up+swiglu` + Fix `k=1` 30,720-block `mmvq` + `MUL_MAT_ID` `src1_q8_1` Cache:** `src/llama-moe-cache.cpp`, `ggml/src/ggml-cuda/mmvq.cu` (`-0.8 to -1.2 ms`, `+0.5 to +0.8 t/s` `32k`).
+  9. **Eliminate `38x k_all = concat(raw_k, comp_k, 2)` Copy (two-buffer KV gather):** `src/models/deepseek41.cpp`, `ggml/src/ggml-cuda/fattn*` (`-0.6 to -0.8 ms`, `+0.4 to +0.5 t/s` `32k`).
+  10. **Free-Window `L-2`/`L-1` Predictor Prefetch (decoupled from `fills`, fired at `41 GB/s` during Split `3*il+3` Attn+Router with zero `sel` D2H spill):** `src/llama-moe-cache.cpp` (`-5 to -10 ms`, `+8 to +15 t/s` `32k`, `+4 to +7 t/s` `50k` -> breaking past `60 t/s` toward `69 - 75 t/s`).

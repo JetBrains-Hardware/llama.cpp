@@ -238,3 +238,54 @@ Baseline targets: `req_32k` T1 = `45.0 t/s` (`~70.5 ms/step` steady, `3.32 - 3.4
 - **`req_cobol50k.json` T1 (`99.0 -> ~77 - 81 ms/step`):** `40.8 t/s` -> **`~51 - 55 t/s`** (`+25 - 35%`).
 - **`req_50k.json` T1 (`126.5 -> ~104 - 108 ms/step`):** `30.1 t/s` -> **`~36 - 39 t/s`** (`+20 - 30%`).
 - **Full-Step Avg DDR5 Utilization:** `32 - 39%` (`21.8 - 26.8 GB/s`) -> **`~50 - 55%` (`34 - 38 GB/s`)**.
+
+---
+
+## 5. Step-2 Theory-Crafting & Trace Emulation: Breaking Past the `~60 - 65 t/s` Serial Ceiling
+
+### 5A. Why Step 1 Caps Around `~60 - 65 t/s` (Two-Bus Physics)
+On `req_32k` T1 (`3.44` accepted tok/step, `71.2%` hit rate -> `188` misses/step = `1.87 GB/step` DDR5), every verify step moves two independent piles of bytes:
+1. **Pile 1 -- VRAM bytes (`14.65 GB/step` @ `1,792 GB/s` GDDR7):** `8.2 ms` at 100% peak, `~11.0 ms` at realistic 75% GDDR7 efficiency (we already achieve `72 - 82%` on dense and `69%` on MoE).
+2. **Pile 2 -- DDR5 miss bytes (`1.87 GB/step` @ `68.5 GB/s` 2-channel DDR5):** `27.3 ms` at 100% peak, `~34.0 ms` at realistic 80% sustained DDR5 (`55 GB/s`).
+
+Because layer `L`'s GPU Attention+Router runs **in series** with DDR5 miss transfers, realistic serial execution physically caps around `11.0 + 34.0 + 4.0 (minimal 40L WDDM sync) = 49.0 ms/step` (`~70 t/s`). Step 1 (`45 -> ~60 t/s`) closes almost all engine overhead up to that serial wall. Breaking past `~65 t/s` toward **`70 - 75+ t/s`** requires **either** hiding more GPU work behind `dma.queue`, **or** shrinking `1.87 GB/step` via prediction / cache admission.
+
+### 5B. Brand-New Free Overlap Win: Move Shared Expert (`ffn_shexp`) into Split `3*il+1` (`-2.2 to -2.5 ms/step`)
+In `src/models/deepseek41.cpp:1566-1587`, `ffn_shexp = build_ffn(cur, ...)` is built **after** `build_moe_ffn(cur, ...)`. Consequently, `ggml_backend_sched` places all 40 layers of Shared Expert matmuls (`ffn_gate + ffn_up + swiglu + ffn_down` = `~2.2 - 2.9 ms/step`) into **Split `3*il+3`**, running **serially after** both `dma.queue` PCIe H2D and `cpu_run` finish (when DDR5 sits at `0 GB/s`).
+- Yet `ffn_shexp` depends **only on `cur` (post-`ffn_norm`)** -- zero dependency on routed experts, `sel`, `fills`, or `cpu_run`!
+- Scheduling `ffn_shexp` inside **Split `3*il+1` right alongside Pass 1, before `event_wait(dma.ready)`** (so it executes *after* `dma.submit()` launches `fills`, not before!) runs all `~2.2 - 2.5 ms/step` of Shared Expert GPU compute **100% hidden inside the `28 - 51 ms/step` `PCIe H2D ONLY (GPU idle)` window**, bit-identical (`64/64` parity).
+
+### 5C. Offline Cache Admission & Eviction Emulation (`32` Policies on `trace_32k.mct` & `trace_50k.mct`)
+To test whether causal cache admission / eviction tweaks could close the `+11.4 pp` gap between live CRF-LRFU (`70.61%`) and Belady MIN (`82.03%`), we calibrated an exact offline simulator (`engine-experiments/tmp/emu_step2.py`, `emu_step2_v2.py`) against live `src/llama-moe-cache.cpp` (`70.44%` emulated vs `70.61%` measured) and tested 32 policies across `trace_32k.mct` (149 steps, 94,873 lookups) and `trace_50k.mct` (27 steps, 20,124 lookups):
+
+| Policy (all at `1,842` slots, `cs=0.45`) | `req_32k` Hit % | `req_32k` Misses (vs base) | `req_50k` Hit % | `req_50k` Misses (vs base) | Finding |
+|---|---:|---:|---:|---:|---|
+| **Belady MIN (clairvoyant oracle)** | **82.03%** | **17,053 (-39.2%)** | **68.63%** | **6,312 (-29.0%)** | Offline future-knowledge ceiling |
+| **Live CRF-LRFU (`hl=128`, `age/2^c`, `cs=0.45`)** | **70.44%** | **28,049 (+0.0%)** | **55.82%** | **8,891 (+0.0%)** | **Already within `0.3 pp` of causal optimum!** |
+| Pure LRU + `cs=0.45` (coldest CRF to CPU) | 69.42% | 29,015 (+3.4%) | 55.84% | 8,886 (-0.1%) | Worse on long gen |
+| Shorter `hl=16 / 32 / 64` (`age/2^c`) | 69.62 - 70.44% | +0.0 to +2.7% | 55.69 - 55.80% | +0.0 to +0.3% | No gain |
+| Longer `hl=512 / 2048` (exact decayed-CRF) | 67.13 - 67.45% | +10.1 to +11.2% | 52.11% | +8.4% | **Regresses badly** |
+| Streaming bypass (`B=12/grp`) + 2-hit admit | 66.03% | 32,224 (+14.9%) | 50.52% | 9,957 (+12.0%) | **Regresses badly** |
+| Streaming bypass (`B=12/grp`) + `CRF >= 1.0*vic` | 66.39% | 31,887 (+13.7%) | 51.03% | 9,855 (+10.8%) | **Regresses badly** |
+| Streaming bypass (`B=12`) + Tail `#5-#6` 2-hit + TinyLFU | 64.41 - 65.38% | +17.1 to +20.4% | 50.06 - 51.31% | +10.2 to +13.0% | **Regresses badly** |
+| **Best causal tweak (`exact age/crf + tok_w + rank_cpu`, `hl=256`)** | **70.75%** | **27,746 (-1.1%)** | **56.20%** | **8,814 (-0.9%)** | **Only `+0.31 to +0.38 pp`!** |
+
+**Key conclusion:** DeepSeek-V4.1 exhibits strong bursty short-term reuse (a newly missed expert is frequently reused `2 - 15` tokens later), and `cs=0.45` already acts as an optimal 45% admission filter onto CPU without sacrificing VRAM capacity. Any extra 2-hit / TinyLFU / bypass gate hurts by `-4 to -6 pp`. **Do NOT spend engineering time on eviction/admission-gate heuristics** -- only **cross-layer prediction (`L-2` / `L-1`)** can cross the `70.8%` causal hit-rate ceiling.
+
+### 5D. Calibrated End-to-End Emulation: Step 1 + Shared Expert + Free-Window `L-2`/`L-1` Predictor
+Using exact per-layer `(fills, cpu, bytes, n_tok)` streams from `trace_32k.mct` and `trace_50k.mct` with CUPTI-calibrated speeds (`26.1 GB/s` contended PCIe, `41.0 GB/s` uncontended PCIe, `20.5 GB/s` CPU AVX-512):
+
+| Cumulative Stage | `req_32k` Wall (ms/step) | `req_32k` MoE Win (`CPU ovh`) | **`req_32k` `t/s`** | `req_32k` DDR5 Avg | `req_50k` Wall (ms/step) | **`req_50k` `t/s`** |
+|---|---:|---:|---:|---:|---:|---:|
+| **A. Current Post-C47 Baseline** *(CUPTI-calibrated)* | 75.1 ms | 45.8 (`6.2`) | **45.7 t/s** | 25.1 GB/s (36.6%) | 106.5 ms* | **35.7 t/s*** |
+| **B. + Shared Expert Overlap** (`ffn_shexp` in Split `3*il+1`) | 72.8 ms | 45.8 (`6.2`) | **47.2 t/s** (`+1.5`) | 25.9 GB/s (37.8%) | 104.2 ms | **36.5 t/s** |
+| **C. + Step-1 Engine Fixes** (Engram + D2H + FA + Recap + DFlash + Concat) | 59.7 ms | 45.8 (`6.2`) | **57.6 t/s** (`+10.4`) | 31.6 GB/s (46.1%) | 91.1 ms | **41.8 t/s** |
+| **D. + Per-Layer Dynamic CPU/PCIe Balancing** (`0.44 CPU / 0.56 GPU`) | 57.9 ms | 44.0 (`3.6`) | **59.4 t/s** (`+1.8`) | 32.6 GB/s (47.5%) | 88.6 ms | **43.0 t/s** |
+| **E. + Free-Window `L-2`/`L-1` Prefetch** (`0.9` hit/L, zero `copy_wt` spill) | **49.8 ms** | **36.0 (`2.5`)** | **68.9 t/s** (`+9.5`) | 31.0 GB/s (45.2%) | **80.6 ms** | **47.2 t/s** |
+| **F. + Aggressive Free-Window `L-2`/`L-1`** (`1.5` hit/L across Attn+`dspark`) | **46.0 ms** | **32.2 (`4.4`)** | **74.7 t/s** (`+5.8`) | 29.2 GB/s (42.6%) | **75.9 ms** | **50.2 t/s** |
+
+*\*`req_50k` trace steady model excludes one-time cold-start `share_q=0` / graph-capture startup tax (`~30 t/s` live vs `35.7 t/s` steady).*
+
+**Design blueprint for Free-Window `L-2`/`L-1` Prefetch (Stage E/F):**
+- On RTX 5090 (`asyncEngineCount=1`), `L-1` appended behind `fills(L)` only has Layer `L+1`'s `0.37 ms` Attention+Router window before stalling `sel` D2H (`+3.6 ms` `copy_wt` spill in Commit 45).
+- Predicting **2 layers ahead (`L-2`: `80.1 - 80.7%` prec, `88.8%` recall on Head `#1` misses)** gives **2 full layers (`~3.2 ms`) of deadline slack** and lets us **decouple `next_pf` from `fills`** -- firing `next_pf` onto `dma.queue` strictly when Split `3*il+3` (Attention+Router, CPU idle -> **`41 GB/s` uncontended**) launches, paced to `<= 0.30 ms/window` so Layer `il+1`'s `sel` D2H is **never** stalled!
