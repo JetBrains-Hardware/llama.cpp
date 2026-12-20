@@ -1263,3 +1263,7 @@ void llama_dsv41_engram_bg_start(
         std::vector<llama_pos>   pos,
         std::vector<llama_token> prev_prefix);
 void llama_dsv41_engram_bg_wait();
+
+// Deferred per-layer async Engram upload for DeepSeek-V4.1 decode splits
+void llama_dsv41_engram_dec_on_split(ggml_backend_sched_t sched, ggml_backend_t backend, int split_id);
+void llama_dsv41_engram_dec_finish();

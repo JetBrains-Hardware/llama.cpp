@@ -1194,6 +1194,9 @@ void llama_context::sched_new(const sched_params & params) {
     sched_prev.reset();
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        ggml_backend_sched_set_split_callback(sched.get(), sched_split_engram, this);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_callback(sched.get(), sched_prefetch_mode, this);
     // with the MoE cache a memory measurement counts the staging (see sched_reserve), the cache sizing leaves room for it
@@ -1299,6 +1302,9 @@ void llama_context::sched_select(int kind) {
         }
 
         ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+        if (model.arch == LLM_ARCH_DEEPSEEK41) {
+            ggml_backend_sched_set_split_callback(sched.get(), sched_split_engram, this);
+        }
         ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
         for (auto & res : gf_res_prev) {
@@ -5836,6 +5842,9 @@ ggml_status llama_context::graph_compute(
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     up_dma.reset();
+    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+        llama_dsv41_engram_dec_finish();
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -5852,6 +5861,11 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+void llama_context::sched_split_engram(ggml_backend_t backend, int split_id, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    llama_dsv41_engram_dec_on_split(lctx->sched.get(), backend, split_id);
 }
 
 ggml_backend_sched_prefetch_mode llama_context::sched_prefetch_mode(const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

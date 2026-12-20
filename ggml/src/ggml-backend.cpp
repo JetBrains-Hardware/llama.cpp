@@ -1319,6 +1319,10 @@ struct ggml_backend_sched {
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
+    ggml_backend_sched_split_callback callback_split;
+    void * callback_split_user_data;
+    uint64_t alloc_seq;
+
     struct ggml_cgraph * copy_graph;
     ggml_backend_event_t copy_ready;
     int copy_before;
@@ -3393,6 +3397,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         const int64_t t1 = do_prof ? ggml_time_us() : 0;
 
+        if (sched->callback_split != NULL) {
+            sched->callback_split(split_backend, split_id, sched->callback_split_user_data);
+        }
+
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         const bool host_read_pending = ggml_backend_sched_copy_split_inputs(sched, split);
@@ -3888,6 +3896,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     sched->is_alloc = true;
+    sched->alloc_seq++;
 
     return true;
 }
@@ -4048,6 +4057,7 @@ bool ggml_backend_sched_plan_restore(ggml_backend_sched_t sched, ggml_backend_sc
     sched->next_copy = 0;
     sched->is_reset  = false;
     sched->is_alloc  = true;
+    sched->alloc_seq++;
 
     return true;
 }
@@ -4118,6 +4128,44 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     }
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_split = callback;
+    sched->callback_split_user_data = user_data;
+}
+
+int ggml_backend_sched_get_tensor_first_split(ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    GGML_ASSERT(sched);
+    if (!tensor) {
+        return 0;
+    }
+    for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        const struct ggml_backend_sched_split * split = &sched->splits[split_id];
+        for (int k = 0; k < split->n_inputs; k++) {
+            const struct ggml_tensor * inp = split->inputs[k].tensor;
+            if (inp == tensor || (inp != NULL && inp->view_src == tensor)) {
+                return split_id;
+            }
+        }
+        const struct ggml_cgraph * g = &split->graph;
+        for (int i = 0; i < g->n_nodes; i++) {
+            const struct ggml_tensor * node = g->nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const struct ggml_tensor * s = node->src[j];
+                if (s == tensor || (s != NULL && s->view_src == tensor)) {
+                    return split_id;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+uint64_t ggml_backend_sched_get_alloc_seq(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->alloc_seq;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

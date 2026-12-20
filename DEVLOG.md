@@ -852,6 +852,23 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
     - `ON  (B1/B2)`: **`30.42 / 28.16`** (**mean `29.29 t/s`**, **`+1.48 t/s` / `+5.3%`**)
 - **Parity (`check_compact_parity.py`, `LLAMA_DSV41_SHEXP_OVERLAP=1`):** **`64/64` exact** (`exact_text=True`, `max_lp_diff=0.081178`, `mean_lp_diff=0.002140`, `pp=2255.5 t/s`, `tg=21.29 t/s`).
 
+---
+
+## Commit 54: Overlap DeepSeek-V4.1 Engram NVMe prefetch and gather per layer during decode (`src/models/deepseek41.cpp`, `src/llama-context.{h,cpp}`, `src/llama-model.h`, `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp`)
+
+- **Problem:** `llama_dsv41_engram_bg_start()` only ran for multi-ubatch prefill (`n_tokens > 256`), leaving `bg_hit=0` on 100% of decode steps. Every decode step synchronously faulted and gathered both Engram layers (`deepseek41.ple.layers = [1, 14]`) from the 125.9 GiB lazy-mmap NVMe file inside `set_inputs` before Layer 0 started (`1.97 - 5.66 ms/step` cold NVMe stall, `0.38 - 0.69 ms/step` warm page cache, with GPU/PCIe/DDR5 all idle).
+- **Changes:**
+  - Added pre-split scheduler hook `ggml_backend_sched_set_split_callback()`, `ggml_backend_sched_get_tensor_first_split()`, and `ggml_backend_sched_get_alloc_seq()` in `ggml/include/ggml-backend.h` and `ggml/src/ggml-backend.cpp`.
+  - Added persistent decode worker `dsv41_engram_dec_state` in `src/models/deepseek41.cpp` (controlled by `LLAMA_DSV41_ENGRAM_ASYNC`, default `1`): on decode ubatches (`n_tokens <= 32`), `llm_graph_input_dsv41::set_input()` hashes all Engram layers (`~0.008 ms`) and wakes the worker without blocking Layer 0.
+  - The worker prefetches and gathers Layer 1 (`e=0`) then Layer 14 (`e=1`), signaling each layer independently. Right before each consuming split (`split 3` for Layer 1 after Layer 0; `split 42` for Layer 14 after Layers 0..13), `llama_context::sched_split_engram()` waits on that layer's ready flag and uploads via `ggml_backend_tensor_set_async()`. Tensor pointers and CUDA graphs remain unchanged.
+- **Measurements (RTX 5090, single-turn T1, `dspark_exp_iq2xxs.gguf`, `18,450 MiB`, `--spec-draft-p-min 0.55`, `cs=0.45`, interleaved A/B pairs `OFF=0` vs `ON=1`, `sleep 8`):**
+  - `[PROF_DEC engram]` visible main-thread stall: `1.971 - 2.510 ms/step` cold NVMe (`0.380 - 0.688 ms/step` warm OS page cache, `bg_hit=0`) -> **`0.027 - 0.045 ms/step`** (`bg_hit=1`, `wait=0.001 ms` [`w0=0.000 ms`, `w1=0.000-0.001 ms`], `splits=[3,42]`, **-95% to -98% stall**).
+  - `req_32k.json` T1 (`1,117` tok, `mean_acc=3.55`, `hit=71.2%`): `OFF` `44.90 / 44.66` (warm mean `44.78 t/s`; cold A1 `43.80 t/s`) vs `ON` **`44.84 / 44.92`** (mean **`44.88 t/s`**, `+0.10 t/s` warm / `+1.08 t/s` vs cold).
+  - `req_cobol50k.json` T1 (`825` tok, `mean_acc=4.29`, `hit=70.5%`): `OFF` `50.47 / 50.36` (mean `50.42 t/s`) vs `ON` **`50.84 / 50.87`** (mean **`50.86 t/s`**, **`+0.44 t/s` / `+0.9%`**).
+  - `req_50k.json` T1 (`99` tok, `mean_acc=3.81`, `hit=57.8%`): `OFF` `30.37 / 30.52` (mean `30.45 t/s`, `set_inp=0.19-0.57 ms`) vs `ON` **`30.66 / 30.38`** (mean **`30.52 t/s`**, `+0.07 t/s`, `set_inp=0.04-0.05 ms`).
+- **Parity (`check_compact_parity.py`, `LLAMA_DSV41_ENGRAM_ASYNC=1`):** **`64/64` exact** (`exact_text=True`, `max_lp_diff=0.081178`, `mean_lp_diff=0.002140`).
+
+
 
 
 

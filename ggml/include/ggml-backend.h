@@ -445,6 +445,12 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // Pre-split callback invoked on the host thread immediately before each split executes
+    typedef void (*ggml_backend_sched_split_callback)(ggml_backend_t backend, int split_id, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data);
+    GGML_API int                  ggml_backend_sched_get_tensor_first_split(ggml_backend_sched_t sched, const struct ggml_tensor * tensor);
+    GGML_API uint64_t             ggml_backend_sched_get_alloc_seq(ggml_backend_sched_t sched);
+
     // From a copy callback only: wait for an external transfer before node i in this split.
     // The caller owns the event and must wait immediately if the request is declined.
     GGML_API bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i, ggml_backend_event_t event);

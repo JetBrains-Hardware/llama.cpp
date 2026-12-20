@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -251,6 +252,121 @@ static dsv41_engram_bg_state & dsv41_engram_bg() {
     return st;
 }
 
+// Persistent background worker for per-layer deferred Engram NVMe prefetch + host gather during decode.
+// Overlaps Layer 1 Engram fetch behind Layer 0 and Layer 14 Engram fetch behind Layers 0..13.
+struct dsv41_engram_dec_state {
+    std::mutex mutex;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::thread worker;
+    bool started = false;
+    bool stop    = false;
+
+    uint64_t job_seq  = 0;
+    uint64_t done_seq = 0;
+
+    // Main-thread-only active flag (avoids mutex on non-decode steps)
+    bool active      = false;
+    bool do_prof_dec = false;
+
+    const ggml_tensor * tab = nullptr;
+    bool can_prefetch = false;
+    size_t n_engram   = 0;
+    std::vector<ggml_tensor *>        dst_tensors;
+    std::vector<std::vector<int32_t>> ids;
+    std::vector<std::vector<float>>   rows;
+    std::vector<int>                  target_split;
+    std::vector<bool>                 layer_ready;
+    std::vector<bool>                 layer_uploaded;
+
+    double step_hash_ms       = 0.0;
+    double step_pf_ms[8]      = {};
+    double step_gather_ms[8]  = {};
+    double step_wait_ms[8]    = {};
+    double step_up_ms         = 0.0;
+
+    // Split lookup cache keyed by (sched, alloc_seq, dst_tensors)
+    ggml_backend_sched_t       cached_sched     = nullptr;
+    uint64_t                   cached_alloc_seq = 0;
+    std::vector<ggml_tensor *> cached_tensors;
+    std::vector<int>           cached_splits;
+
+    void worker_loop() {
+        uint64_t cur_seq = 0;
+        while (true) {
+            size_t n_eng = 0;
+            const ggml_tensor * tab_local = nullptr;
+            bool pf_local   = false;
+            bool prof_local = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_work.wait(lock, [&] { return stop || job_seq > cur_seq; });
+                if (stop) {
+                    return;
+                }
+                cur_seq    = job_seq;
+                n_eng      = n_engram;
+                tab_local  = tab;
+                pf_local   = can_prefetch;
+                prof_local = do_prof_dec;
+            }
+            for (size_t e = 0; e < n_eng; ++e) {
+                const int64_t t0 = prof_local ? ggml_time_us() : 0;
+                if (pf_local) {
+                    llama_prefetch_rows(tab_local, ids[e].data(), ids[e].size());
+                }
+                const int64_t t1 = prof_local ? ggml_time_us() : 0;
+                rows[e].resize(ids[e].size() * (size_t) tab_local->ne[0]);
+                llm_graph_host_get_rows(tab_local, ids[e].data(), (int64_t) ids[e].size(), rows[e].data());
+                const int64_t t2 = prof_local ? ggml_time_us() : 0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (prof_local && e < 8) {
+                        step_pf_ms[e]     = (t1 - t0) / 1000.0;
+                        step_gather_ms[e] = (t2 - t1) / 1000.0;
+                    }
+                    layer_ready[e] = true;
+                }
+                cv_done.notify_all();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                done_seq = cur_seq;
+            }
+            cv_done.notify_all();
+        }
+    }
+
+    void ensure_started() {
+        if (!started) {
+            started = true;
+            worker = std::thread([this]() { worker_loop(); });
+        }
+    }
+
+    void wait_all_locked(std::unique_lock<std::mutex> & lock) {
+        if (done_seq < job_seq) {
+            cv_done.wait(lock, [&] { return done_seq == job_seq; });
+        }
+    }
+
+    ~dsv41_engram_dec_state() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv_work.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+static dsv41_engram_dec_state & dsv41_engram_dec() {
+    static dsv41_engram_dec_state st;
+    return st;
+}
+
 static uint64_t dsv41_engram_key(
         const llama_model * model,
         int64_t n_tokens,
@@ -278,11 +394,109 @@ static uint64_t dsv41_engram_key(
 } // namespace
 
 void llama_dsv41_engram_bg_wait() {
-    auto & st = dsv41_engram_bg();
-    std::lock_guard<std::mutex> lock(st.mutex);
-    if (st.worker.joinable()) {
-        st.worker.join();
+    {
+        auto & st = dsv41_engram_bg();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (st.worker.joinable()) {
+            st.worker.join();
+        }
     }
+    {
+        auto & dec = dsv41_engram_dec();
+        std::unique_lock<std::mutex> lock(dec.mutex);
+        dec.wait_all_locked(lock);
+        dec.active = false;
+    }
+}
+
+void llama_dsv41_engram_dec_on_split(ggml_backend_sched_t sched, ggml_backend_t backend, int split_id) {
+    auto & dec = dsv41_engram_dec();
+    if (!dec.active) {
+        return;
+    }
+    if (split_id == 0) {
+        const uint64_t aseq = ggml_backend_sched_get_alloc_seq(sched);
+        if (dec.cached_sched == sched && dec.cached_alloc_seq == aseq && dec.cached_tensors == dec.dst_tensors) {
+            dec.target_split = dec.cached_splits;
+        } else {
+            dec.target_split.resize(dec.n_engram);
+            for (size_t e = 0; e < dec.n_engram; ++e) {
+                dec.target_split[e] = ggml_backend_sched_get_tensor_first_split(sched, dec.dst_tensors[e]);
+            }
+            dec.cached_sched     = sched;
+            dec.cached_alloc_seq = aseq;
+            dec.cached_tensors   = dec.dst_tensors;
+            dec.cached_splits    = dec.target_split;
+        }
+    }
+    for (size_t e = 0; e < dec.n_engram; ++e) {
+        if (!dec.layer_uploaded[e] && dec.target_split[e] <= split_id) {
+            const int64_t tw0 = dec.do_prof_dec ? ggml_time_us() : 0;
+            {
+                std::unique_lock<std::mutex> lock(dec.mutex);
+                if (!dec.layer_ready[e]) {
+                    dec.cv_done.wait(lock, [&] { return dec.layer_ready[e]; });
+                }
+            }
+            const int64_t tw1 = dec.do_prof_dec ? ggml_time_us() : 0;
+            ggml_tensor * dst = dec.dst_tensors[e];
+            if (dst && dst->buffer) {
+                const size_t nbytes = dec.rows[e].size() * sizeof(float);
+                if (backend && ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(dst->buffer))) {
+                    ggml_backend_tensor_set_async(backend, dst, dec.rows[e].data(), 0, nbytes);
+                } else {
+                    ggml_backend_tensor_set(dst, dec.rows[e].data(), 0, nbytes);
+                }
+            }
+            const int64_t tw2 = dec.do_prof_dec ? ggml_time_us() : 0;
+            if (dec.do_prof_dec) {
+                if (e < 8) {
+                    dec.step_wait_ms[e] = (tw1 - tw0) / 1000.0;
+                }
+                dec.step_up_ms += (tw2 - tw1) / 1000.0;
+            }
+            dec.layer_uploaded[e] = true;
+        }
+    }
+}
+
+void llama_dsv41_engram_dec_finish() {
+    auto & dec = dsv41_engram_dec();
+    if (!dec.active) {
+        return;
+    }
+    {
+        std::unique_lock<std::mutex> lock(dec.mutex);
+        dec.wait_all_locked(lock);
+    }
+    if (dec.do_prof_dec) {
+        static struct {
+            int64_t n = 0;
+            double hash_ms = 0, w0_ms = 0, w1_ms = 0, up_ms = 0;
+            double pf0_ms = 0, pf1_ms = 0, g0_ms = 0, g1_ms = 0;
+        } dp;
+        dp.n++;
+        dp.hash_ms += dec.step_hash_ms;
+        dp.w0_ms   += dec.step_wait_ms[0];
+        dp.w1_ms   += dec.n_engram > 1 ? dec.step_wait_ms[1] : 0.0;
+        dp.up_ms   += dec.step_up_ms;
+        dp.pf0_ms  += dec.step_pf_ms[0];
+        dp.pf1_ms  += dec.n_engram > 1 ? dec.step_pf_ms[1] : 0.0;
+        dp.g0_ms   += dec.step_gather_ms[0];
+        dp.g1_ms   += dec.n_engram > 1 ? dec.step_gather_ms[1] : 0.0;
+        if (dp.n % 50 == 0) {
+            const double inv = 1.0 / 50.0;
+            const double stall = (dp.hash_ms + dp.w0_ms + dp.w1_ms + dp.up_ms) * inv;
+            const int s0 = dec.target_split.size() > 0 ? dec.target_split[0] : -1;
+            const int s1 = dec.target_split.size() > 1 ? dec.target_split[1] : -1;
+            LLAMA_LOG_INFO("[PROF_DEC engram] n=%lld bg_hit=1 | stall=%.3f ms (hash=%.3f wait=%.3f [w0=%.3f w1=%.3f] up=%.3f) | bg(pf0=%.3f pf1=%.3f g0=%.3f g1=%.3f) splits=[%d,%d]\n",
+                (long long) dp.n, stall, dp.hash_ms*inv, (dp.w0_ms + dp.w1_ms)*inv, dp.w0_ms*inv, dp.w1_ms*inv, dp.up_ms*inv,
+                dp.pf0_ms*inv, dp.pf1_ms*inv, dp.g0_ms*inv, dp.g1_ms*inv, s0, s1);
+            dp.hash_ms = dp.w0_ms = dp.w1_ms = dp.up_ms = 0.0;
+            dp.pf0_ms = dp.pf1_ms = dp.g0_ms = dp.g1_ms = 0.0;
+        }
+    }
+    dec.active = false;
 }
 
 void llama_dsv41_engram_bg_start(
@@ -535,6 +749,38 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
             }
         }
         if (!bg_hit) {
+            static const bool dec_async_enabled = getenv("LLAMA_DSV41_ENGRAM_ASYNC") == nullptr || atoi(getenv("LLAMA_DSV41_ENGRAM_ASYNC")) != 0;
+            const bool use_dec_async = dec_async_enabled && ubatch->token && !ubatch->is_mixed() &&
+                    engram_tab[0] != nullptr && ubatch->n_tokens <= 32;
+            if (use_dec_async) {
+                auto & dec = dsv41_engram_dec();
+                {
+                    std::unique_lock<std::mutex> lock(dec.mutex);
+                    dec.wait_all_locked(lock);
+                    dec.ensure_started();
+                    dec.n_engram     = engram_ids.size();
+                    dec.tab          = engram_tab[0];
+                    dec.can_prefetch = model.can_prefetch.count(model.per_layer_tok_embd) > 0;
+                    dec.do_prof_dec  = do_prof_dec;
+                    dec.dst_tensors  = engram_ids;
+                    dec.ids.resize(dec.n_engram);
+                    dec.rows.resize(dec.n_engram);
+                    dec.layer_ready.assign(dec.n_engram, false);
+                    dec.layer_uploaded.assign(dec.n_engram, false);
+                    for (size_t e = 0; e < dec.n_engram; ++e) {
+                        model.engram_hash((int) e, *ubatch, prev, dec.ids[e]);
+                    }
+                    const int64_t t1 = do_prof_dec ? ggml_time_us() : 0;
+                    dec.step_hash_ms = do_prof_dec ? (t1 - t0) / 1000.0 : 0.0;
+                    dec.step_up_ms   = 0.0;
+                    for (int i = 0; i < 8; ++i) {
+                        dec.step_pf_ms[i] = dec.step_gather_ms[i] = dec.step_wait_ms[i] = 0.0;
+                    }
+                    dec.active = true;
+                    dec.job_seq++;
+                }
+                dec.cv_work.notify_one();
+            } else {
             // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
             std::vector<std::vector<int32_t>> ids(engram_ids.size());
             std::vector<int32_t> all;
@@ -589,6 +835,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                         (long long) ep.n, ep.total_ms*inv, ep.hash_ms*inv, ep.pf_ms*inv, ep.gather_ms*inv, ep.up_ms*inv);
                     ep.hash_ms = ep.pf_ms = ep.gather_ms = ep.up_ms = ep.total_ms = 0.0;
                 }
+            }
             }
         }
     }
