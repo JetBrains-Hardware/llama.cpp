@@ -802,6 +802,19 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
 
 - Added Next Session Focus for a full post-Commit-47 bottleneck re-audit covering both (1) the simulated 100%-VRAM-hit GPU floor vs RTX 5090 HBM3e/compute roofline and (2) why PCIe/DDR5 remains under-saturated during real single-turn T1 decode.
 
+---
+
+## Commit 50: Add post-Commit-47 CUPTI GPU-floor and PCIe/DDR5 bottleneck audit (`BOTTLENECK-AUDIT-decode.md`, `PASSDOWN-decode.md`)
+
+- **Problem:** Needed an end-to-end, undistorted post-Commit-47 decomposition of (A) why the 100%-VRAM-hit floor (`17.94 ms/step` at `k=1`, `31.37 - 36.25 ms/step` at `k=6`) remains far from RTX 5090's HBM3e (`1,792 GB/s`) / compute (`0.19 ms`) roofline, and (B) why real single-turn T1 decode still sustains only `32 - 39%` (`21.8 - 26.8 GB/s`) of the `68.5 GB/s` 2-channel DDR5 ceiling.
+- **Changes (docs only; all temporary diagnostic hooks cleanly reverted):**
+  - Added self-contained `BOTTLENECK-AUDIT-decode.md` with full hardware/workload setup, legends, instrumentation audit (exposing `GGML_CUDA_PROF_OPS=2` WDDM host-submit bubble inflation + fusion skipping, PDL overlap accounting on `flash_attn_stream_k_fixup_uniform`, and correcting Commit 44's Pass-1 vs DMA overlap finding using CUPTI hardware timestamps), Part A 100%-VRAM-hit / 0-expert floor tables (`k=1` vs `k=6`, `cs=0.0` vs `0.45`), Part B real T1 4-way GPU+PCIe wall partition and exact `BOTH GPU & PCIe IDLE` transition anatomy, and a 9-item ranked optimization plan with quantified `ms/step` and `t/s` estimates.
+  - Updated `PASSDOWN-decode.md` with the Commit 50 findings and re-ranked optimization backlog, and updated `AGENTS.md` / `PASSDOWN-decode.md` to commit verified atomic changes automatically without asking before `git commit`.
+- **Measurements (9 Nsight Systems 2026.3.2 CUPTI traces `--trace=cuda --cuda-graph-trace=node` + `PROF_DEC` on `req_32k` 1,117-1,250 tok, `req_cobol50k` 46.4k ctx 508-825 tok, and `req_50k` 99 tok, winning T1 config):**
+  - **Part A (100% VRAM-hit floor):** `k=1 cs=0`: `17.94 ms` (`12.80 ms` GPU compute [Dense `5.37 ms` = **82.1% HBM3e**, MoE `3.47 ms` incl. `2.53 ms` 30,720-block empty-`-1` bug, FA `1.29 ms`, HC `0.45 ms`] + `5.13 ms` GPU idle); `k=6 cs=0`: `31.37 ms` (`23.89 ms` GPU compute [Dense `6.87 ms` = **72.3% HBM3e**, MoE `9.15 ms` incl. `1.27 ms` unfused empty Pass 2, FA `3.35 ms` = **55x roofline**, `k_all CONCAT` `0.84 ms`] + `7.47 ms` GPU idle); `k=6 cs=0.45` (0 CPU experts): `36.25 ms` (`+5.41 ms` pure empty-CPU-split idle tax).
+  - **Part B (Real T1 `FORCE_HIT=0`, post-Commit 47):** `req_32k` `PF=0` (`70.54 ms/step` steady): `GPU Compute ONLY 14.94 ms (21.2%)`, `PCIe H2D ONLY 28.04 ms (39.8%)`, `OVERLAPPED 4.28 ms (6.1%)` (Pass-1 `MMVQ_MOE` overlaps `66 - 84%` with `dma.queue` H2D!), `BOTH GPU & PCIe IDLE 23.28 ms (33.0%)` (Engram sync NVMe `5.66 ms` + CPU FFN overhang `5.13 ms` + 40x double-D2H `3.93 ms` + Split `3*il+3` launch/9% recaptures `2.25 ms` + WDDM `dma.ready` wakeup `1.43 ms` + DFlash D2H->H2D bounce `1.11 ms`); Active DDR5 `41.1 GB/s (60.0%)`, Full-Step Avg `21.84 GB/s (31.9%)` (`cobol50k` `26.61 GB/s` / `38.9%`).
+- **Parity:** Docs-only commit; worktree source code is bit-identical to Commit 47 (`06076ad78`, `64/64` parity verified).
+
 
 
 

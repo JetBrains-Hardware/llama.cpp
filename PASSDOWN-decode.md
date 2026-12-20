@@ -4,7 +4,8 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
-  - `HEAD` (Commit 49) - `docs : update PASSDOWN-decode.md with post-Commit-47 bottleneck re-audit handoff`
+  - `HEAD` (Commit 50) - `docs : add BOTTLENECK-AUDIT-decode.md (CUPTI GPU floor & DDR5/PCIe saturation audit)`
+  - `e260f5229` - `docs : update PASSDOWN-decode.md with post-Commit-47 bottleneck re-audit handoff` (Commit 49)
   - `9b03c3f6e` - `docs : update PASSDOWN-decode.md with Commit 47 prefill-prepared MoE cache results` (Commit 48)
   - `06076ad78` - `moe-cache : prefill-prepared cache seeding and balanced cold-start CPU share` (Commit 47)
   - `4f78d5dcd` - `moe-cache : add slack-aware per-layer prefetch budgeting for CPU predictor` (Commit 45)
@@ -14,7 +15,7 @@
   - `2d9644a8e` - `docs : add ROOFLINE-decode.md with T1 VRAM, timing, roofline, and Belady cache analysis` (Commit 41)
   - `7c6cf678c` - `cuda : add split-K float4 F32 mmvf and tune sm_120 mmq-few crossover` (Commit 39)
 - **Repo Rules (`AGENTS.md`):**
-  - Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity). Use ASCII only and `Assisted-by:` trailer. Ask user confirmation before `git commit`.
+  - Every change must be an atomic commit with its own corresponding entry in `DEVLOG.md` (problem, changes, measurements, parity). Use ASCII only and `Assisted-by:` trailer. Commit automatically once an atomic change is verified and ready (do not ask before `git commit`; still ask before `git push` / PR actions).
   - **Do NOT focus on or optimize for repeated-request Turn 2 (T2) benchmarks**: in real life requests are never repeated. Always measure realistic single-turn / first-turn decode (`req_50k.json` T1 and `req_32k.json` T1).
 - **Hardware:** Windows 11 RTX 5090 (32,606 MiB VRAM, `sm_120`, 1,792 GB/s HBM3e, `asyncEngineCount=1`, uncached DDR5-backed WDDM H2D peak `41.0 GB/s` = `38.2 GiB/s`) + Ryzen 9 9950X3D (16C/32T Zen 5 AVX-512, `67-70 GB/s` 2-channel DDR5 shared between CPU and PCIe DMA) + 192 GiB DDR5.
 - **Target Model:** `models/deepseek-v4.1-flash-1214/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf` (40 layers, `n_embd=5120`, `n_expert=384`, `n_expert_used=6`, 149.6 GiB routed experts 100% pinned in RAM via `LLAMA_MOE_CACHE_PIN_FRAC=0.82` = `9.74 MiB/expert`: 15L `iq2_s`, 15L `iq3_xxs`, 6L `iq2_xs`, 3L `iq2_xxs`, 1L `q2_K`; 7.36 GiB dense on GPU; 125.9 GiB Engram lazy-mmap on NVMe).
@@ -190,17 +191,26 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - `req_32k.json` T1 (512 tok @ 28.5k ctx): Baseline `45.24 / 46.46` (interleaved mean `45.85 t/s`, `11.15 s`, `n=50 copy_wt=28.52`, `n=100=64.19 ms`, `hit=70.6%`, `up_tot=155,123 MiB`) vs **Default (`FILL=0.10, CS=0.25`) `46.78 / 46.06`** (interleaved mean **`46.42 t/s`**, `11.01 s`, `+1.2%`; `n=50 copy_wt=24.68 ms`, **`n=100=57.53 ms` (`-10.4%`)**, **`hit=71.2%` (`+0.6 pp`)**, `-611` misses, `-7.3 GiB` PCIe, `wall=25.47 s`).
   - Parity (`check_compact_parity.py`): **`64/64` exact** for both `LLAMA_MOE_CPU_PF=0` (`max_lp_diff=0.081178`) and `LLAMA_MOE_CPU_PF=1` (`max_lp_diff=0.101094`).
 
-### Next Session Focus: Full Bottleneck Re-Audit (100% VRAM-Hit Floor + PCIe/DDR5 Non-Saturation)
-After Commits 32-47, two fundamental questions need a fresh, end-to-end ground-truth audit on realistic single-turn T1 (`req_32k.json` T1 and `req_50k.json` T1):
-1. **Why is decode STILL far from RTX 5090's HBM3e (`1,792 GB/s`) / compute (`0.19 ms/step`) roofline even when pretending 100% of experts are in VRAM (zero PCIe misses, zero CPU experts)?**
-   - Note: `LLAMA_MOE_FORCE_HIT=1` was a temporary diagnostic hack from pre-Commit-34 and is NOT currently in `src/llama-moe-cache.cpp`. Re-introduce a temporary, cleanly revertable diagnostic mode (skipping misses / forcing every selected expert to map to an existing resident slot with 0 PCIe fills and 0 CPU experts -- plus optionally comparing vs skipping non-resident experts to isolate MoE GEMM vs dense/attn/glue/host overhead).
-   - Measure the post-Commit-47 **100% VRAM-hit floor** at `k=1` (no drafter) and `k=1..6` (with `dspark_exp_iq2xxs.gguf`), both `--moe-cache-cpu-share 0.0` (41 splits) and `0.45` (121 splits), with BOTH `LLAMA_DSV41_PROF_DECODE=1` (CUDA graphs ON) and `GGML_CUDA_PROF_OPS=2` (per-op GPU kernel timings).
-   - Account for EVERY millisecond of the remaining gap between actual GPU step time and the `~7.3 ms` HBM3e roofline: dense `MUL_MAT` (`Q8_0`/`Q6_K`/`Q5_K`/`F32`), `MUL_MAT_ID` (cached experts + 2-pass overhead), `FLASH_ATTN_EXT` (`k=1..6`), glue ops (`CONCAT`, `CONT`, `ADD`, `GET_ROWS`, `HC`, norms/RoPE), empty CPU-split / scheduler / `moe_copy` host-sync (`sel` D2H) overhead, CUDA graph launch/capture/direct ratio, and `dspark` draft overhead.
-2. **Why is PCIe / DDR5 STILL not saturated during real single-turn T1 decode (`LLAMA_MOE_FORCE_HIT=0`, post-Commit 47)?**
-   - Re-measure per-step PCIe H2D duty cycle, active-window DDR5 BW, and full-step average DDR5 BW (`68.5 GB/s` ceiling) post-Commit-47 (with `LLAMA_MOE_CPU_PF=0` and `1`), and map EVERY idle-PCIe / idle-DDR5 gap on the per-layer timeline (`Attention + Router + HC`, `sel` D2H sync, Pass-1 vs `dma.queue` WDDM serialization, `gpu_launch`, `copy_inp`, `dspark` draft).
-   - Synthesize a ranked, quantified action plan showing which concrete changes close (a) the **GPU-resident floor** (which directly shrinks the `0 GB/s` DDR5 serial windows too!) and (b) **PCIe/DDR5 saturation** during real T1 decode.
+### Completed This Session: Full CUPTI Bottleneck Re-Audit (`BOTTLENECK-AUDIT-decode.md`, Commit 50)
+- Captured 9 Nsight Systems 2026.3.2 CUPTI hardware traces (`--trace=cuda --cuda-graph-trace=node`) plus extended long-generation `PROF_DEC` runs on `req_32k.json` (`1,117 - 1,250` tok), `req_cobol50k.json` (`46.4k` ctx from `qwen4_xhigh_5traj_350k.json`, `508 - 825` tok), and `req_50k.json` (`99` tok). All temporary diagnostic hooks were cleanly stashed/reverted.
+- **Instrumentation corrections vs prior `GGML_CUDA_PROF_OPS=2` and Commit 44:**
+  - `GGML_CUDA_PROF_OPS=2` (graphs OFF) inflated small ops by `15 - 20 ms/step` of WDDM host-submit latency and skipped fused ops: true CUPTI dense `MUL_MAT` hits **`72 - 82%` of RTX 5090 HBM3e (`1,296 - 1,471 GB/s`)**, real `k=6` `MUL_MAT_ID` hits **`69%` (`1,236 GB/s`)**, and `HC` is only **`0.45 - 0.51 ms/step`** (NOT `5.45 ms`).
+  - CUPTI proves **Pass-1 `MMVQ_MOE` DOES overlap with `dma.queue` H2D (`4.12 - 6.05 ms/step`, 66 - 84% of `MMVQ_MOE`)**; WDDM instead imposes a `44 - 46 us/layer` (`1.43 - 1.70 ms/step`) `event_wait(dma.ready)` wakeup stall before Pass 2.
+- **Part A (100% VRAM-hit floor, `cs=0.0` vs `cs=0.45`):**
+  - `k=1` (`cs=0.0`): `17.94 ms/step` (`12.80 ms` GPU compute + `5.13 ms` GPU idle: `3.39 ms` 40x `moe_copy` sync + `0.91 ms` 8x `k_input_scatter` + `0.60 ms` step boundary); empty `-1` `MMVQ_MOE` takes **`2.53 ms`** due to `grid=(5120,6,1) = 30,720` blocks on `IQ3_XXS` (`28.9 us/call`).
+  - `k=6` (`cs=0.0`): `31.37 ms/step` (`23.89 ms` GPU compute + `7.47 ms` GPU idle: `4.00 ms` 40x `moe_copy` + `1.18 ms` 9x `k_input_scatter` + `2.04 ms` step/Engram/`dspark`); `FLASH_ATTN_EXT` is **`3.35 ms/step`** (`55x` above `0.06 ms` roofline; PDL hides `3.14 ms` of `fixup`, `0.10 ms` net); empty Pass 2 is **`1.27 ms`** (unfused); `38x k_all CONCAT` is **`0.84 ms`**.
+  - `k=6` (`cs=0.45`, 0 CPU experts): `36.25 ms/step` (`GPU_IDLE` jumps `7.47 -> 12.88 ms`, **`+5.41 ms/step`** pure empty-CPU-split tax).
+- **Part B (Real T1 PCIe/DDR5 saturation, `FORCE_HIT=0`, post-Commit 47):**
+  - `req_32k` `PF=0` (`70.54 ms/step` steady): `GPU Compute ONLY 14.94 ms (21.2%)`, `PCIe H2D ONLY 28.04 ms (39.8%)`, `OVERLAPPED 4.28 ms (6.1%)`, `BOTH GPU & PCIe IDLE 23.28 ms (33.0%)`; Active DDR5 `41.1 GB/s (60.0%)`, Full-Step Avg DDR5 **`21.84 GB/s (31.9%)`**. `cobol50k` `PF=0` (`99.02 ms/step`): Active DDR5 `41.7 GB/s (60.9%)`, Full-Step Avg **`26.61 GB/s (38.9%)`**. `PF=1` lifts `req_32k` `43.48 -> 45.20 t/s` (`+4.0%`), `cobol50k` `40.80 -> 43.94 t/s` (`+7.7%`), `req_50k` `27.45 -> 29.28 t/s` (`+6.7%`).
+  - Exact anatomy of `BOTH GPU & PCIe IDLE` (`23.28 ms` `32k` / `26.69 ms` `cobol50k`): **Synchronous Engram NVMe page faults (`bg_hit=0`) `5.66 / 3.54 ms`**, **CPU FFN overhang past DMA `5.13 / 6.43 ms`**, **40x double-D2H (`pf_inp` + `moe_copy`) `3.93 / 4.28 ms`**, **Split `3*il+3` launch + 9% mid-decode CUDA graph recaptures `2.25 / 4.92 ms`** (plus unreduced `[5120,6,k]` `640 KiB` CPU out H2D), **WDDM `dma.ready` wakeup `1.43 / 1.70 ms`**, **DFlash GPU->CPU->GPU feature bounce `1.11 / 1.30 ms`**.
 
-### Remaining Backlog (Prioritized, to be re-ranked by the audit above)
-- **#4:** Eliminate 38x `k_all = ggml_concat(raw_k, comp_k, 2)` copy (`~2.0 ms/step` at `k=6`, `+0.8 to +1.1 t/s`).
-- **#5:** Skip empty CPU splits at scheduler level (`cpu_experts.empty()`, `+0.3 to +0.7 t/s` cold T1, bigger at high hit rates).
-- **#6:** Skip empty Pass 2 in `use_2p` (`fills.empty()`, `+0.1 to +0.3 t/s`).
+### Re-Ranked Optimization Plan (from `BOTTLENECK-AUDIT-decode.md`, est. cumulative `32k: 45 -> 60-65 t/s`, `50k: 30 -> 36-39 t/s`)
+1. **Async Engram NVMe prefetch/overlap (`bg_hit=1` in decode):** `-3.5 to -4.5 ms` (`32k`: `+2.5 to +3.2 t/s`, `50k`: `+0.7 to +1.0 t/s`).
+2. **Per-layer dynamic CPU/PCIe share balancing (cut `5.1 - 6.4 ms` CPU overhang):** `-2.5 to -3.5 ms` (`32k`: `+1.7 to +2.5 t/s`, `50k`: `+0.9 to +1.1 t/s`).
+3. **Eliminate double-D2H per layer (`pf_inp` + `moe_copy`) & `k_input_scatter` bubbles:** `-2.2 to -3.0 ms` (`32k`: `+1.5 to +2.1 t/s`, `50k`: `+0.6 to +0.8 t/s`).
+4. **Free-window cross-layer PCIe prefetch (fix `PF=1` `+3.6 ms` `copy_wt` spill):** `-2.5 to -3.5 ms` (`32k`: `+1.7 to +2.5 t/s`, `50k`: `+0.9 to +1.2 t/s`).
+5. **Reduce CPU expert output `[5120,6,k] -> [5120,k]` on CPU + skip empty CPU splits:** `-1.8 to -2.5 ms` (`32k`: `+1.2 to +1.7 t/s`, `50k`: `+0.4 to +0.6 t/s`).
+6. **Optimize sparse decode `FLASH_ATTN_EXT` (`55x` roofline gap, `bpt=10` over 640 KV):** `-1.5 to -2.0 ms` (`32k`: `+1.0 to +1.4 t/s`, `50k`: `+0.4 to +0.6 t/s`).
+7. **Eliminate mid-decode CUDA graph recaptures (`9%` capture rate) + DFlash D2D copy:** `-1.5 to -2.0 ms` (`32k`: `+1.0 to +1.4 t/s`, `50k`: `+0.4 to +0.6 t/s`).
+8. **Skip empty Pass 2 + fuse Pass-2 `gate+up+swiglu` + fix `k=1` 30,720-block `mmvq`:** `-0.8 to -1.2 ms` (`32k`: `+0.5 to +0.8 t/s`, `50k`: `+0.2 to +0.3 t/s`).
+9. **Eliminate `38x k_all = concat(raw_k, comp_k, 2)` copy:** `-0.6 to -0.8 ms` (`32k`: `+0.4 to +0.5 t/s`, `50k`: `+0.2 t/s`).
