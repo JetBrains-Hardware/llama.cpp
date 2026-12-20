@@ -1992,6 +1992,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_moe_route_ids.clear();
 
     params = {};
 
@@ -2232,6 +2233,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    moe_cache_seed_only(params.moe_cache_seed_only),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -3134,6 +3136,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     if (moe_cache != nullptr) {
         selected_experts = moe_cache->build_seed_ids(*this, cache_layer, selected_experts);
+    } else if (moe_cache_seed_only != nullptr) {
+        selected_experts = moe_cache_seed_only->build_seed_ids(*this, cache_layer, selected_experts);
+        if (selected_experts->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            res->t_moe_route_ids.emplace_back(il, selected_experts);
+        }
     }
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, cache_layer, selected_experts);

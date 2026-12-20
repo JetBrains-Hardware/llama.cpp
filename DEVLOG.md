@@ -758,6 +758,38 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
 
 - Recorded Commit 45 (`4f78d5dcd`, slack-aware per-layer prefetch budgeting for `LLAMA_MOE_CPU_PF=1`: `req_32k.json` T1 `44.41 -> 45.50 t/s` mean / `46.32 t/s` peak, `n=100` `66.54 -> 62.48 ms`, `hit 70.6% -> 73.4%`, `prec 86.9%`; `req_50k.json` T1 `27.58 -> 29.82 t/s`, `hit 56.7% -> 59.3%`; `64/64` parity) and added exact code pointers (`llama-context.cpp`, `llama-moe-cache.cpp`, and `~/llm/engines/strata-src/`) for the next session's focus on preparing the MoE cache from prefill routing statistics + cold-start `share_q`.
 
+---
+
+## Commit 47: Add prefill-prepared MoE cache seeding and balanced cold-start CPU share (`src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-context.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`)
+
+- **Problem:** Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1`, `vram_lend()` moves `moe_cache` into `moe_cache_lent` during prefill so `build_seed_ids()` and `seed()` never run. On `vram_reclaim()` right before T1 decode starts, `g.lru` is reset completely empty (`n_filled = 0`, `crf[] = 0`, `last_use[] = -1`), and the `g.lru.n_filled == g.lru.main_cap()` gate forces `share_q = 0` (CPU 100% idle, PCIe-only cold fill) for the first ~5-6 speculative verify steps (`step 1` hit rate `0.0%`, `761` PCIe fills, `0` CPU, `~350 ms`).
+- **Changes:**
+  - `src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-context.cpp`: pass `moe_cache_seed_only` in `llm_graph_params` while `moe_prefill_borrow_active` is true so `build_moe_ffn()` emits contiguous output `ffn_moe_topk_out` tensors (`7.5 MiB` total at `ub=8192`) stored in `llm_graph_result::t_moe_route_ids` (surviving graph reuse), and tally them into `moe_cache_lent->record_prefill_routes()` after each prefill ubatch (`~1.5 ms/ubatch`, zero prefill `pp t/s` regression).
+  - `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`:
+    - Record per-layer prefill routing frequencies (uniform full-prompt default; optional token-level exponential tail decay via `LLAMA_MOE_CACHE_PREFILL_DECAY=<tokens>`).
+    - In `vram_reclaim()`, call `prefill_prepare()` before `upload_lookup()`: seed `g.lru.crf[]` and `last_use[]` for all experts (`crf = prefill_crf_scale * p_route`, default `16.0`, env `LLAMA_MOE_CACHE_PREFILL_CRF`), rank top experts globally per group (`LLAMA_MOE_CACHE_PREFILL_GLOBAL=1`, `0` = equal per layer), assign physical slots sorted by `(il, e)` for coalesced sequential H2D DMA, attach slots to class LRU tails in ascending score order (keeping empty slots at `head[0]` so `victim()` fills empty slots first), and bulk upload via chunked (`<=128`) `h2d_batch_fn` (`cudaMemcpyBatchAsync`, `34 - 41 GB/s`).
+    - Relaxed the cold-start `share_q` gate to use `cold_cpu_share_q` (`LLAMA_MOE_CACHE_COLD_CPU_SHARE`, default `0.25`, clamped to `cpu_share`) while `n_filled < main_cap()`, so CPU runs the coldest 25% of cold-start misses (lowest prefill CRF) in parallel with PCIe filling the warmest 75% into empty VRAM slots without overloading CPU or hurting hit rate.
+    - Default `LLAMA_MOE_CACHE_PREFILL_PREP=1`, `LLAMA_MOE_CACHE_PREFILL_FILL=0.10` (Zipf head: `186/1842` slots = `1,813 MiB` in `50-55 ms`), `LLAMA_MOE_CACHE_COLD_CPU_SHARE=0.25`.
+- **Measurements (RTX 5090, realistic single-turn T1 only, `dspark_exp_iq2xxs.gguf`, `--moe-cache-mib 18450`, `--spec-draft-p-min 0.55`, `cs=0.45`, `LLAMA_DSV41_PROF_DECODE=1`, interleaved A/B pairs with `sleep 8`):**
+  - **Fill-ratio & recency trade-off (`req_50k` & `req_32k` T1):**
+    - Pre-warming `100%` (`1,842` slots, `17,964 MiB`, `471-560 ms` at `33.7-40.6 GB/s`) lifted `req_50k` step-1 hit rate from `0.0%` -> `35.2%` and cut `req_32k` `n=50` step time `76.96 -> 71.07 ms/step` (`-295 ms`), but a pre-warmed expert can save at most 1 compulsory miss before normal decode fills all slots (~5-6 steps), so `50%-100%` fill paid more in upload (`250-560 ms`) than it saved in decode (`140-295 ms`).
+    - Tail decay (`DECAY=512 / 2048`), per-layer equal quota (`GLOBAL=0`), `CRF=0`, and `COLD_CPU_SHARE=0.45` (`n=50 cpu_run` `35.6 -> 44.3 ms`, hit `-1.1 to -2.8 pp`) all underperformed uniform full-prompt + `GLOBAL=1` + `CRF=16` + `COLD_CPU_SHARE=0.25`.
+  - **`req_50k.json` T1 (99 tok / 26 verify steps @ 43.6k ctx, 2 interleaved rounds, identical 99-tok path):**
+    - Baseline (`PREP=0, CS=0`): `29.93 / 30.24` (mean `30.09 t/s`, `3257.3 ms`, `hit=56.7%`, `misses=8,705`, `up_tot=54,159 MiB`, `wall=24.75-27.45 s`).
+    - Standalone `COLD_CS=0.25` (`PREP=0`): `30.61 / 30.10` (mean `30.36 t/s`, `3228.3 ms`, `hit=55.6%` `-1.1 pp`, `misses=8,855`).
+    - Standalone `FILL=0.10` (`COLD_CS=0`): `30.53 / 30.86` (mean `30.70 t/s`, `3192.7 ms`, `+2.0%`, `hit=58.1%` `+1.4 pp`, `misses=8,417`).
+    - CRF-only + `COLD_CS=0.25` (`FILL=0.00`, `0.1 ms` upload): `31.22 / 31.27` (mean `31.25 t/s`, `3136.1 ms`, `+3.9%`, `hit=56.8%`, `up_tot=50,672 MiB`, `wall=24.13 s`).
+    - **Default (`FILL=0.10, CRF=16, COLD_CS=0.25`, `54.2 ms` upload):** `31.00 / 30.67` (plus `30.40` final default check; interleaved mean **`30.84 t/s`**, `3178.0 ms`, **`+2.5%`**, **`hit=57.8%` (`+1.1 pp`)**, `misses=8,494` (`-211`), `up_tot=49,163 MiB` (`-5.0 GiB`), `wall=24.31 s`).
+    - **Default + `LLAMA_MOE_CPU_PF=1`:** `31.14 / 31.07 / 30.99` (mean **`31.07 t/s`**, `3154.6 ms`, **`+3.3%` vs base / `+3.2%` vs `base+PF` `30.10 t/s`**, **`hit=59.7%` (`+3.0 pp`)**, `misses=8,101` (`-604`), `up_tot=46,908 MiB` (`-7.3 GiB`), `wall=23.91-24.39 s`).
+  - **`req_32k.json` T1 (512 tok @ 28.5k ctx, 2 interleaved rounds + sweep):**
+    - Baseline (`PREP=0, CS=0`): `45.24 / 46.46` (interleaved mean `45.85 t/s`, `11.15 s`; all 4 runs mean `45.07 t/s`; `n=50=72.84 ms` (`copy_wt=28.52`), `n=100=64.19 ms`, `hit=70.6%`, `misses=27,942`, `up_tot=155,123 MiB`).
+    - CRF-only + `COLD_CS=0.25` (`FILL=0.00`): `45.44 / 46.01` (mean `45.73 t/s`, `11.18 s`, `n=100=61.55 ms`, `hit=70.7%`, `up_tot=152,903 MiB`).
+    - **Default (`FILL=0.10, CRF=16, COLD_CS=0.25`, `50-55 ms` upload):** `46.78 / 46.06` (interleaved mean **`46.42 t/s`**, `11.01 s`, `+1.2%` vs interleaved base; all 5 runs `45.75 / 46.78 / 46.06 / 45.35 / 45.12` mean `45.81 t/s`; `n=50 copy_wt=24.68 ms` (`-3.84 ms`), **`n=100=57.53 ms` (`-6.66 ms/step` / `-10.4%`)**, **`hit=71.2%` (`+0.6 pp`)**, `misses=27,331` (`-611`), `up_tot=147,778 MiB` (`-7.3 GiB`), `wall=25.47 s`).
+    - Combined with `LLAMA_MOE_CPU_PF=1`: `base+PF` `46.95 / 46.68` (`131` steps = `83.3 ms/step`, `n=50=76.18 ms`, `hit=73.4%`); `FILL=0.00+CS=0.25+PF` `46.19 / 45.68` (`136` steps = `81.8 ms/step`, `n=50=71.90 ms` `-4.28 ms/step`, `hit=73.2%`); `FILL=0.10+CS=0.25+PF` `44.59 / 44.41` (`137` steps, `hit=73.6%` `+3.0 pp`, `n=100=59.98 ms`).
+- **Parity (`check_compact_parity.py`, default binary):**
+  - `LLAMA_MOE_CPU_PF=0`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.081178`, `mean_lp_diff=0.002140` (`tg=64: 21.41 t/s`).
+  - `LLAMA_MOE_CPU_PF=1`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.101094`, `mean_lp_diff=0.003730` (`tg=64: 20.94 t/s`).
+
 
 
 

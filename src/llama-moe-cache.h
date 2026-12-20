@@ -128,6 +128,10 @@ public:
     void vram_lend();
     void vram_reclaim();
 
+    // record prefill routing statistics while VRAM is lent so vram_reclaim() can seed CRF and pre-warm hot experts
+    bool prefill_prepare_enabled() const;
+    void record_prefill_routes(const std::vector<std::pair<int32_t, ggml_tensor *>> & route_ids);
+
     // opt-in next-layer predicted expert IDs (I32 tensor computed in layer il's router split, for async prefetch of il+1)
     void clear_prefetch_ids() const;
     void set_prefetch_ids(int32_t il, ggml_tensor * ids) const;

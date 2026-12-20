@@ -3620,6 +3620,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
+        if (res && moe_prefill_borrow_active && moe_cache_lent && !res->t_moe_route_ids.empty()) {
+            ggml_backend_sched_synchronize(sched.get());
+            moe_cache_lent->record_prefill_routes(res->t_moe_route_ids);
+        }
+
         if (moe_cache) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
         }
@@ -5771,8 +5776,9 @@ llm_graph_params llama_context::graph_params(
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
-        /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.cross               =*/ &cross,
+        /*.moe_cache           =*/ moe_cache.get(),
+        /*.moe_cache_seed_only =*/ (moe_prefill_borrow_active && moe_cache_lent && moe_cache_lent->prefill_prepare_enabled()) ? moe_cache_lent.get() : nullptr,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,

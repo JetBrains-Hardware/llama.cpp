@@ -943,6 +943,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_cache        * moe_cache_seed_only = nullptr;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1060,7 +1061,9 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            moe_cache == other.moe_cache &&
+            moe_cache_seed_only == other.moe_cache_seed_only;
     }
 };
 
@@ -1139,6 +1142,9 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    // per-layer routed expert ids recorded during prefill when MoE cache VRAM is lent
+    std::vector<std::pair<int32_t, ggml_tensor *>> t_moe_route_ids;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
@@ -1233,6 +1239,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_moe_cache        * moe_cache_seed_only;
 
     const llama_hadamard * hdmd;
 

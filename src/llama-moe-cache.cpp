@@ -2373,6 +2373,29 @@ struct llama_moe_cache::impl {
     std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
     bool vram_lent = false;
 
+    // Prefill routing tally & reclaim pre-warming (under LLAMA_MOE_CACHE_PREFILL_BORROW=1)
+    bool     prefill_prep_enabled = true;
+    float    prefill_fill_frac    = 0.10f;
+    float    prefill_decay_hl     = 0.0f;
+    float    prefill_crf_scale    = 16.0f;
+    bool     prefill_global_rank  = true;
+    float    cold_cpu_share_f     = 0.25f;
+    uint32_t cold_cpu_share_q     = 0;
+
+    struct prefill_tally {
+        std::vector<std::vector<float>> score;
+        std::vector<double> tok_weight;
+        int64_t n_tokens   = 0;
+        int64_t n_ubatches = 0;
+
+        void reset(size_t n_layers) {
+            score.assign(n_layers, {});
+            tok_weight.assign(n_layers, 0.0);
+            n_tokens   = 0;
+            n_ubatches = 0;
+        }
+    } pf_tally;
+
     bool device_lookup = false;
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
 
@@ -2428,6 +2451,40 @@ struct llama_moe_cache::impl {
         {
             const char * env = getenv("LLAMA_MOE_CACHE_SEED_CHECK");
             seed_check = env != nullptr && atoi(env) != 0;
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_PREP");
+            prefill_prep_enabled = env == nullptr ? seed_enabled : atoi(env) != 0;
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_FILL");
+            if (env != nullptr) {
+                prefill_fill_frac = std::clamp((float) atof(env), 0.0f, 1.0f);
+            }
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_DECAY");
+            if (env != nullptr) {
+                prefill_decay_hl = std::max(0.0f, (float) atof(env));
+            }
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_CRF");
+            if (env != nullptr) {
+                prefill_crf_scale = std::max(0.0f, (float) atof(env));
+            }
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_PREFILL_GLOBAL");
+            if (env != nullptr) {
+                prefill_global_rank = atoi(env) != 0;
+            }
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_COLD_CPU_SHARE");
+            if (env != nullptr) {
+                cold_cpu_share_f = std::clamp((float) atof(env), 0.0f, 1.0f);
+            }
         }
 
         const bool dedupe = llama_moe_cache_dedupe();
@@ -2622,6 +2679,7 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
+        cold_cpu_share_q = cold_cpu_share_f >= 1.0f ? cpu_share_q : (uint32_t) std::lround(std::min(cold_cpu_share_f, cpu_share)*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
             if (trace == nullptr) {
@@ -4256,8 +4314,8 @@ struct llama_moe_cache::impl {
             cpu_pf.tot_hits += (int64_t) pf_promoted;
         }
 
-        // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.main_cap() ? cpu_share_q : 0;
+        // part of the misses is computed on the CPU once the cache is full (or at cold_cpu_share_q while warming up)
+        const uint32_t share_q = has_cpu ? (g.lru.n_filled == g.lru.main_cap() ? cpu_share_q : cold_cpu_share_q) : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -4556,8 +4614,331 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        pf_tally.reset(layers.size());
         vram_lent = true;
         LLAMA_LOG_INFO("%s: lent %.2f MiB of MoE cache VRAM for prefill (host pins preserved)\n", __func__, freed/1024.0/1024.0);
+    }
+
+    void record_prefill_routes(const std::vector<std::pair<int32_t, ggml_tensor *>> & route_ids) {
+        if (!prefill_prep_enabled || route_ids.empty()) {
+            return;
+        }
+        if (pf_tally.score.size() != layers.size()) {
+            pf_tally.reset(layers.size());
+        }
+        static thread_local std::vector<int32_t> ids_buf;
+        static thread_local std::vector<float>   tok_w;
+        int64_t ubatch_tokens = 0;
+
+        for (const auto & [il, t] : route_ids) {
+            if (t == nullptr || t->buffer == nullptr || il < 0 || il >= (int32_t) layers.size()) {
+                continue;
+            }
+            const layer & l = layers[il];
+            if (l.ig < 0 || l.owner < 0) {
+                continue;
+            }
+            GGML_ASSERT(t->type == GGML_TYPE_I32 && ggml_is_contiguous(t));
+            const int32_t owner    = l.owner;
+            const group & g        = groups[l.ig];
+            const int32_t n_expert = g.lru.n_expert;
+            const int32_t n_used   = (int32_t) t->ne[0];
+            const int64_t n_tok    = t->ne[1];
+            if (n_used <= 0 || n_tok <= 0) {
+                continue;
+            }
+            if (ubatch_tokens == 0) {
+                ubatch_tokens = n_tok;
+                if (prefill_decay_hl > 0.0f) {
+                    tok_w.resize((size_t) n_tok);
+                    const float inv_hl = 1.0f / prefill_decay_hl;
+                    for (int64_t it = 0; it < n_tok; ++it) {
+                        tok_w[(size_t) it] = std::exp2(-(float) (n_tok - 1 - it) * inv_hl);
+                    }
+                }
+            }
+            ids_buf.resize((size_t) n_used * (size_t) n_tok);
+            ggml_backend_tensor_get(t, ids_buf.data(), 0, ggml_nbytes(t));
+
+            auto & sc = pf_tally.score[owner];
+            if ((int32_t) sc.size() != n_expert) {
+                sc.assign(n_expert, 0.0f);
+            }
+            if (prefill_decay_hl > 0.0f) {
+                const float ubatch_decay = std::exp2(-(float) n_tok / prefill_decay_hl);
+                for (float & v : sc) {
+                    v *= ubatch_decay;
+                }
+                pf_tally.tok_weight[owner] *= (double) ubatch_decay;
+                double sum_w = 0.0;
+                const bool same_len = (int64_t) tok_w.size() == n_tok;
+                const float inv_hl = 1.0f / prefill_decay_hl;
+                for (int64_t it = 0; it < n_tok; ++it) {
+                    const float w = same_len ? tok_w[(size_t) it] : std::exp2(-(float) (n_tok - 1 - it) * inv_hl);
+                    sum_w += (double) w;
+                    const int32_t * row = ids_buf.data() + it * n_used;
+                    for (int32_t k = 0; k < n_used; ++k) {
+                        const int32_t e = row[k];
+                        if (e >= 0 && e < n_expert) {
+                            sc[e] += w;
+                        }
+                    }
+                }
+                pf_tally.tok_weight[owner] += sum_w;
+            } else {
+                for (int64_t i = 0; i < n_tok * n_used; ++i) {
+                    const int32_t e = ids_buf[(size_t) i];
+                    if (e >= 0 && e < n_expert) {
+                        sc[e] += 1.0f;
+                    }
+                }
+                pf_tally.tok_weight[owner] += (double) n_tok;
+            }
+        }
+        if (ubatch_tokens > 0) {
+            pf_tally.n_tokens += ubatch_tokens;
+            pf_tally.n_ubatches++;
+        }
+    }
+
+    void prefill_prepare() {
+        if (!prefill_prep_enabled || pf_tally.n_tokens <= 0) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        struct item {
+            int32_t il;
+            int32_t e;
+            float   prob;
+            int32_t slot;
+        };
+        std::vector<item> cands;
+        std::vector<item> chosen;
+        std::vector<item> layer_cands;
+        std::vector<int32_t> order;
+        std::vector<void *>       h2d_dsts;
+        std::vector<const void *> h2d_srcs;
+        std::vector<size_t>       h2d_sizes;
+
+        int64_t tot_filled = 0;
+        int64_t tot_cap    = 0;
+        size_t  tot_bytes  = 0;
+
+        for (group & g : groups) {
+            moe_cache_lru & lru = g.lru;
+            const int32_t cap = lru.main_cap();
+            if (cap <= 0 || g.n_owners <= 0) {
+                continue;
+            }
+            tot_cap += cap;
+            const int32_t n_expert = lru.n_expert;
+
+            cands.clear();
+            for (int32_t il : g.layers) {
+                if (layers[il].owner != il || layers[il].experts.empty()) {
+                    continue;
+                }
+                const bool has_sc = (size_t) il < pf_tally.score.size() &&
+                                    pf_tally.score[il].size() == (size_t) n_expert &&
+                                    (size_t) il < pf_tally.tok_weight.size() &&
+                                    pf_tally.tok_weight[il] > 0.0;
+                if (!has_sc) {
+                    continue;
+                }
+                const auto & sc = pf_tally.score[il];
+                const float inv_tw = (float) (1.0 / pf_tally.tok_weight[il]);
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    const float p = sc[e] * inv_tw;
+                    const int32_t key = lru.make_key(il, e);
+                    if (p > 0.0f) {
+                        if (prefill_crf_scale > 0.0f) {
+                            lru.crf[key]      = prefill_crf_scale * p;
+                            lru.last_use[key] = lru.clock[il];
+                        } else {
+                            lru.crf[key]      = 0.0f;
+                            lru.last_use[key] = -1;
+                        }
+                        cands.push_back({ il, e, p, -1 });
+                    } else {
+                        lru.crf[key]      = 0.0f;
+                        lru.last_use[key] = -1;
+                    }
+                }
+            }
+
+            const int32_t target_fill = std::clamp((int32_t) std::lround((double) cap * (double) prefill_fill_frac), 0, cap);
+            if (target_fill <= 0 || cands.empty()) {
+                continue;
+            }
+
+            chosen.clear();
+            if (prefill_global_rank) {
+                const size_t n_take = std::min<size_t>((size_t) target_fill, cands.size());
+                if (n_take < cands.size()) {
+                    std::nth_element(cands.begin(), cands.begin() + n_take, cands.end(), [](const item & a, const item & b) {
+                        return a.prob != b.prob ? a.prob > b.prob : (a.il != b.il ? a.il < b.il : a.e < b.e);
+                    });
+                    cands.resize(n_take);
+                }
+                chosen = cands;
+            } else {
+                const int32_t base_q = target_fill / g.n_owners;
+                int32_t rem = target_fill % g.n_owners;
+                for (int32_t il : g.layers) {
+                    if (layers[il].owner != il || layers[il].experts.empty()) {
+                        continue;
+                    }
+                    const int32_t q = base_q + (rem > 0 ? 1 : 0);
+                    if (rem > 0) {
+                        rem--;
+                    }
+                    if (q <= 0 || (size_t) il >= pf_tally.score.size() || pf_tally.score[il].size() != (size_t) n_expert || pf_tally.tok_weight[il] <= 0.0) {
+                        continue;
+                    }
+                    const auto & sc = pf_tally.score[il];
+                    const float inv_tw = (float) (1.0 / pf_tally.tok_weight[il]);
+                    layer_cands.clear();
+                    for (int32_t e = 0; e < n_expert; ++e) {
+                        if (sc[e] > 0.0f) {
+                            layer_cands.push_back({ il, e, sc[e] * inv_tw, -1 });
+                        }
+                    }
+                    const size_t n_take = std::min<size_t>((size_t) q, layer_cands.size());
+                    if (n_take < layer_cands.size()) {
+                        std::nth_element(layer_cands.begin(), layer_cands.begin() + n_take, layer_cands.end(), [](const item & a, const item & b) {
+                            return a.prob != b.prob ? a.prob > b.prob : a.e < b.e;
+                        });
+                        layer_cands.resize(n_take);
+                    }
+                    chosen.insert(chosen.end(), layer_cands.begin(), layer_cands.end());
+                }
+            }
+
+            if (chosen.empty()) {
+                continue;
+            }
+
+            // Sort chosen by (il, e) for physical slot assignment so consecutive experts coalesce in H2D DMA
+            std::sort(chosen.begin(), chosen.end(), [](const item & a, const item & b) {
+                return a.il != b.il ? a.il < b.il : a.e < b.e;
+            });
+            const int32_t n_fill = (int32_t) chosen.size();
+            for (int32_t s = 0; s < n_fill; ++s) {
+                chosen[(size_t) s].slot = s;
+                const int32_t il  = chosen[(size_t) s].il;
+                const int32_t e   = chosen[(size_t) s].e;
+                const int32_t key = lru.make_key(il, e);
+                lru.key_of[s] = key;
+                lru.slot_map[il][e] = s;
+                if (lru.last_use[key] < 0) {
+                    lru.last_use[key] = lru.clock[il];
+                }
+            }
+            lru.n_filled = n_fill;
+
+            // Attach filled slots to class LRU tails in ascending prob order; empty slots [n_fill..cap-1] stay at head[0]
+            order.resize((size_t) n_fill);
+            for (int32_t i = 0; i < n_fill; ++i) {
+                order[(size_t) i] = i;
+            }
+            std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                const auto & ia = chosen[(size_t) a];
+                const auto & ib = chosen[(size_t) b];
+                return ia.prob != ib.prob ? ia.prob < ib.prob : (ia.il != ib.il ? ia.il < ib.il : ia.e < ib.e);
+            });
+            for (int32_t idx : order) {
+                const auto & it = chosen[(size_t) idx];
+                const int32_t key = lru.make_key(it.il, it.e);
+                const int cls = std::clamp(moe_cache_lru::class_of_crf(std::max(1.0f, lru.crf[key])), 0, moe_cache_lru::n_class - 1);
+                lru.move(it.slot, cls);
+            }
+
+            ggml_backend_t backend = devices[g.id].backend;
+            const bool can_batch = h2d_batch_fn != nullptr;
+            auto flush_h2d = [&]() {
+                if (h2d_dsts.empty()) {
+                    return;
+                }
+                h2d_batch_fn(backend, h2d_dsts.data(), h2d_srcs.data(), h2d_sizes.data(), h2d_dsts.size());
+                h2d_dsts.clear();
+                h2d_srcs.clear();
+                h2d_sizes.clear();
+            };
+
+            size_t group_bytes = 0;
+            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                ggml_tensor * bank = g.banks[ip];
+                const size_t expert_size = bank->nb[2];
+                for (int32_t i = 0; i < n_fill; ) {
+                    const int32_t il = chosen[(size_t) i].il;
+                    const layer & l = layers[il];
+                    const ggml_tensor * w = l.experts[ip];
+                    GGML_ASSERT(w->nb[2] == expert_size);
+                    int32_t n = 1;
+                    while (i + n < n_fill &&
+                           chosen[(size_t) (i + n)].il == il &&
+                           chosen[(size_t) (i + n)].e == chosen[(size_t) i].e + n &&
+                           chosen[(size_t) (i + n)].slot == chosen[(size_t) i].slot + n) {
+                        n++;
+                    }
+                    const uint8_t * src_ptr = (const uint8_t *) w->data + (size_t) chosen[(size_t) i].e * expert_size;
+                    const size_t dst_off    = (size_t) chosen[(size_t) i].slot * expert_size;
+                    const size_t run_bytes  = (size_t) n * expert_size;
+                    const bool use_reader   = reader && !pins.has(w);
+                    if (use_reader) {
+                        uploads.push_back({ bank, dst_off, src_ptr, run_bytes });
+                    } else if (can_batch && bank->data != nullptr) {
+                        h2d_dsts.push_back((char *) bank->data + dst_off);
+                        h2d_srcs.push_back(src_ptr);
+                        h2d_sizes.push_back(run_bytes);
+                        if (h2d_dsts.size() >= 128) {
+                            flush_h2d();
+                        }
+                    } else {
+                        ggml_backend_tensor_set_async(backend, bank, src_ptr, dst_off, run_bytes);
+                    }
+                    group_bytes += run_bytes;
+
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows * sizeof(float);
+                            ggml_backend_tensor_set_async(backend, scale_bank,
+                                l.scales[ip][k].data() + (size_t) chosen[(size_t) i].e * rows,
+                                (size_t) chosen[(size_t) i].slot * scale_size, (size_t) n * scale_size);
+                            group_bytes += (size_t) n * scale_size;
+                        }
+                    }
+                    i += n;
+                }
+            }
+            flush_h2d();
+            if (!uploads.empty()) {
+                reader->upload(backend, uploads);
+                uploads.clear();
+            }
+            tot_filled += n_fill;
+            tot_bytes  += group_bytes;
+            stats_seed.misses += (size_t) n_fill;
+            stats_seed.bytes  += group_bytes;
+        }
+
+        for (device & d : devices) {
+            if (d.backend != nullptr) {
+                ggml_backend_synchronize(d.backend);
+            }
+        }
+        const int64_t n_tok_rec = pf_tally.n_tokens;
+        const int64_t n_ub_rec  = pf_tally.n_ubatches;
+        pf_tally.reset(layers.size());
+        const double ms   = (ggml_time_us() - t0) / 1000.0;
+        const double gbps = ms > 0.0 ? (tot_bytes / 1e9) / (ms / 1000.0) : 0.0;
+        LLAMA_LOG_INFO("%s: prefill-prepared %lld/%lld slots (%.1f%%) from %lld prompt tok (%lld ub): %.2f MiB in %.1f ms (%.1f GB/s; decay=%.0f crf=%.1f global=%d cold_cs=%.2f)\n",
+            __func__, (long long) tot_filled, (long long) tot_cap,
+            tot_cap > 0 ? 100.0 * (double) tot_filled / (double) tot_cap : 0.0,
+            (long long) n_tok_rec, (long long) n_ub_rec,
+            tot_bytes / (1024.0 * 1024.0), ms, gbps,
+            prefill_decay_hl, prefill_crf_scale, (int) prefill_global_rank, cold_cpu_share_f);
     }
 
     void vram_reclaim() {
@@ -4597,6 +4978,8 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             g.lru.reset_slots();
             for (int32_t il : g.layers) {
+                layers[il].cpu_experts.clear();
+                layers[il].cpu_acc = 0;
                 if (layers[il].slot_map != nullptr) {
                     int32_t * slots = (int32_t *) layers[il].slot_map->data;
                     std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
@@ -4620,6 +5003,9 @@ struct llama_moe_cache::impl {
             }
             g.dev_newer = false;
             g.gen++;
+        }
+        prefill_prepare();
+        for (group & g : groups) {
             if (g.dev_lookup && g.map != nullptr && g.state != nullptr) {
                 upload_lookup(g);
             }
@@ -4654,7 +5040,9 @@ struct llama_moe_cache::impl {
     }
 
     bool seeds(const llama_moe_cache_layer & layer, int64_t n_ubatch) const {
-        if (!seed_enabled || n_ubatch <= max_batch || layer.il < 0 || layer.il >= (int32_t) layers.size() || layers[layer.il].ig < 0) {
+        const bool enabled = vram_lent ? prefill_prep_enabled : seed_enabled;
+        const int64_t min_ubatch = vram_lent ? 8 : max_batch;
+        if (!enabled || n_ubatch <= min_ubatch || layer.il < 0 || layer.il >= (int32_t) layers.size() || layers[layer.il].ig < 0) {
             return false;
         }
         for (const ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
@@ -5559,6 +5947,14 @@ void llama_moe_cache::vram_lend() {
 
 void llama_moe_cache::vram_reclaim() {
     pimpl->vram_reclaim();
+}
+
+bool llama_moe_cache::prefill_prepare_enabled() const {
+    return pimpl->prefill_prep_enabled;
+}
+
+void llama_moe_cache::record_prefill_routes(const std::vector<std::pair<int32_t, ggml_tensor *>> & route_ids) {
+    pimpl->record_prefill_routes(route_ids);
 }
 
 void llama_moe_cache::clear_prefetch_ids() const {
