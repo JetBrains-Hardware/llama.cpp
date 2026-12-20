@@ -790,6 +790,12 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   - `LLAMA_MOE_CPU_PF=0`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.081178`, `mean_lp_diff=0.002140` (`tg=64: 21.41 t/s`).
   - `LLAMA_MOE_CPU_PF=1`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.101094`, `mean_lp_diff=0.003730` (`tg=64: 20.94 t/s`).
 
+---
+
+## Commit 48: Update `PASSDOWN-decode.md` with Commit 47 prefill-prepared MoE cache results (`PASSDOWN-decode.md`)
+
+- Recorded Commit 47 (`06076ad78`, prefill-prepared MoE cache seeding + balanced `0.25` cold-start CPU share) verified single-turn T1 measurements on `req_50k.json` and `req_32k.json`, fill-ratio trade-offs (`0% / 10% / 25% / 50% / 75% / 100%`), `64/64` parity results, and updated the remaining backlog.
+
 
 
 

@@ -4,7 +4,9 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
-  - `HEAD` (Commit 46) - `docs : update PASSDOWN-decode.md with Commit 45 slack-aware prefetch and prefill-seeding handoff`
+  - `HEAD` (Commit 48) - `docs : update PASSDOWN-decode.md with Commit 47 prefill-prepared MoE cache results`
+  - `06076ad78` - `moe-cache : prefill-prepared cache seeding and balanced cold-start CPU share` (Commit 47)
+  - `0171da59b` - `docs : update PASSDOWN-decode.md with Commit 45 slack-aware prefetch and prefill-seeding handoff` (Commit 46)
   - `4f78d5dcd` - `moe-cache : add slack-aware per-layer prefetch budgeting for CPU predictor` (Commit 45)
   - `6b8b965a4` - `docs : add PREFETCH-DMA-AUDIT-decode.md (Head-vs-Tail, WDDM overlap, DDR5 utilization)` (Commit 44)
   - `9441774ff` - `docs : update PASSDOWN-decode.md with Commit 41-42 results and L-2/PCIe handoff` (Commit 43)
@@ -174,27 +176,21 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - Parity (`check_compact_parity.py`): **`64/64` exact** for both `LLAMA_MOE_CPU_PF=0` and `LLAMA_MOE_CPU_PF=1`.
   - **Benchmarking note:** Windows 11 9950X3D exhibits bimodal thread placement (`cpu_run` ~35 ms fast vs ~43 ms slow) and occasional startup WDDM OOM at `18450 MiB` (`~510 MiB` free) if back-to-back runs have `<5 s` gap; always run interleaved A/B pairs with `sleep 5` between server restarts.
 
-### Next Session Focus: Prefill-Prepared MoE Cache (Porting Strata's Prefill-Seeding Logic + Cold-Start Fix)
-1. **Inspect both existing codebases first:**
-   - **Our branch (`engine-experiments/wt-dsv41-unsloth`):**
-     - `src/llama-context.cpp:3292` (`moe_cache->vram_lend()`), `:3312` (`moe_cache->vram_reclaim()`), and `:3949, 5971, 6194-6206` (`moe_cache->seed(...)`).
-     - `src/llama-moe-cache.cpp:4260` (`share_q` cold-start gate `g.lru.n_filled == g.lru.main_cap()`), `:4524` (`vram_lend()`), `:4563` (`vram_reclaim()`), and `:4715` (`seed(...)`).
-     - Root cause of cold T1 decode (`56.7%` hit rate on `req_50k` T1, `91.0%` of Belady misses are compulsory cold-start misses): with `LLAMA_MOE_CACHE_PREFILL_BORROW=1` (winning config), `vram_lend()` frees the `18,418 MiB` MoE cache VRAM during prefill (`ubatch=8192`), so existing `seed()` has no VRAM bank to populate, and `vram_reclaim()` re-allocates the cache completely empty (`n_filled = 0`, `crf[] = 0`) right before T1 decode starts! Worse, `share_q = 0` until `n_filled == main_cap()`, forcing the first ~15-18 decode steps (over half of `req_50k` T1!) to run PCIe-only at `38.9 GB/s` (`56.8%` DDR5).
-   - **Strata reference (`C:/Users/erokh/llm/engines/strata-src/`):**
-     - `engine/src/prefill/prefill.cpp:5831` (`if (on_routes) on_routes(l, ids_h, T * K);`)
-     - `engine/src/program/generate.cpp:15441` (`sp.on_routes = ...`)
-     - `engine/include/strata/prefill/prefill.hpp:261-263`
-     - `engine/include/strata/core/expert_source.hpp:673-880` (`STRATA_ADAPT_FETCH` / `STRATA_RAM_ADAPT` / `STRATA_RAM_ADAPT2`)
-2. **Design & prototype prefill-prepared MoE cache for single-turn T1:**
-   - **Collect per-layer expert routing counts during prefill** (even while `vram_lent == true` under `PREFILL_BORROW=1`, with optional recency weighting toward the prompt tail / last ubatch so `req_50k` & `req_32k` prompt-tail experts get prioritized!).
-   - **Prepare the cache on `vram_reclaim()` (before decode token 0):**
-     - Seed `g.lru.crf[]` (and `last_use[]`) from the prefill routing tally AND bulk-pre-warm the top-ranked experts per group into the freshly reclaimed `18,418 MiB` VRAM banks via fast uncontended `41 GB/s` `cudaMemcpyBatchAsync` H2D!
-     - Measure the exact trade-off between **prefill->decode handoff upload cost** (`18.4 GiB / 41 GB/s ~= 0.45 s` full fill, or partial top-K fill e.g. 25%/50%/75%/100% = `0.11 - 0.45 s`!) vs **T1 decode hit rate & wall-clock `t/s` AND total end-to-end wall time (`pp + tg`)** on BOTH `req_50k.json` T1 and `req_32k.json` T1!
-   - **Also test cold-start `share_q = 0.45`** (removing/relaxing `g.lru.n_filled == g.lru.main_cap()` at `src/llama-moe-cache.cpp:4260`) both standalone and combined with prefill seeding + `LLAMA_MOE_CPU_PF=1`.
-   - Measure strictly on realistic single-turn T1 (`req_50k.json` T1 and `req_32k.json` T1, NO T2) with interleaved A/B pairs (`LLAMA_DSV41_PROF_DECODE=1`) and verify `64/64` exact parity (`check_compact_parity.py`).
+### Completed This Session: Prefill-Prepared MoE Cache + Balanced Cold-Start CPU Share (Commit 47)
+- **Files:** `src/llama-graph.h`, `src/llama-graph.cpp`, `src/llama-context.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`.
+- **Root cause & physical trade-off verified:**
+  - Under `LLAMA_MOE_CACHE_PREFILL_BORROW=1`, `vram_lend()` moved `moe_cache` into `moe_cache_lent`, so no prefill routing statistics were recorded, `vram_reclaim()` reset `g.lru` empty (`n_filled=0, crf=0`), and `share_q = 0` kept CPU 100% idle for the first ~5-6 speculative verify steps (`step 1` hit `0.0%`, `761` PCIe fills, `0` CPU, `~350 ms`).
+  - Bulk pre-warming `100%` (`1,842` slots = `17,964 MiB` at `33.7-40.6 GB/s` in `471-560 ms` via chunked `<=128` `cudaMemcpyBatchAsync`) lifted `req_50k` step-1 hit rate `0.0% -> 35.2%` and cut `req_32k` `n=50` step time `76.96 -> 71.07 ms/step` (`-295 ms`), but because a pre-warmed expert can save at most 1 compulsory miss before normal decode fills all slots (~5-6 steps), `50%-100%` fill cost more in upload (`250-560 ms`) than it saved in decode (`140-295 ms`).
+  - Full `COLD_CPU_SHARE=0.45` overloaded CPU during cold start (`n=50 cpu_run` `35.6 -> 44.3 ms`) and dropped hit rate (`-1.1 to -2.8 pp`).
+- **Winning design (enabled by default):**
+  - Record per-layer prefill routing frequencies while `vram_lent == true` (`t_moe_route_ids` in `llm_graph_result`, `7.5 MiB` at `ub=8192`, `~1.5 ms/ubatch`, zero `pp` slowdown).
+  - On `vram_reclaim()`, seed `crf[]`/`last_use[]` for all 384 experts (`LLAMA_MOE_CACHE_PREFILL_CRF=16.0`), pre-warm the Zipf head (`LLAMA_MOE_CACHE_PREFILL_FILL=0.10`, `186/1842` slots = `1,813 MiB` in `50-55 ms`, ranked globally per group `LLAMA_MOE_CACHE_PREFILL_GLOBAL=1`, uniform full-prompt `LLAMA_MOE_CACHE_PREFILL_DECAY=0`), and use balanced cold-start CPU share `LLAMA_MOE_CACHE_COLD_CPU_SHARE=0.25` while `n_filled < main_cap()` (so CPU computes the coldest 25% of misses while PCIe fills empty VRAM slots with the warmest 75%).
+- **Verified Measurements (single-turn T1, `dspark_exp_iq2xxs.gguf`, `18,450 MiB`, `p_min=0.55`, `cs=0.45`, interleaved A/B pairs):**
+  - `req_50k.json` T1 (exact 99 tok / 26 steps): Baseline `29.93 / 30.24` (mean `30.09 t/s`, `3257 ms`, `hit=56.7%`, `up_tot=54,159 MiB`) vs **Default (`FILL=0.10, CS=0.25`) `31.00 / 30.67 / 30.40`** (interleaved mean **`30.84 t/s`**, `+2.5%`, **`hit=57.8%` (`+1.1 pp`)**, `-211` misses, `-5.0 GiB` PCIe, `wall=24.31 s`) vs **CRF-only (`FILL=0.00, CS=0.25`, `0.1 ms` upload) `31.22 / 31.27`** (`+3.9%`, `hit=56.8%`, `wall=24.13 s`) vs **Default + `CPU_PF=1` `31.14 / 31.07 / 30.99`** (mean **`31.07 t/s`**, `+3.3%` vs base / `+3.2%` vs `base+PF` `30.10 t/s`, **`hit=59.7%` (`+3.0 pp`)**, `-604` misses, `-7.3 GiB` PCIe).
+  - `req_32k.json` T1 (512 tok @ 28.5k ctx): Baseline `45.24 / 46.46` (interleaved mean `45.85 t/s`, `11.15 s`, `n=50 copy_wt=28.52`, `n=100=64.19 ms`, `hit=70.6%`, `up_tot=155,123 MiB`) vs **Default (`FILL=0.10, CS=0.25`) `46.78 / 46.06`** (interleaved mean **`46.42 t/s`**, `11.01 s`, `+1.2%`; `n=50 copy_wt=24.68 ms`, **`n=100=57.53 ms` (`-10.4%`)**, **`hit=71.2%` (`+0.6 pp`)**, `-611` misses, `-7.3 GiB` PCIe, `wall=25.47 s`).
+  - Parity (`check_compact_parity.py`): **`64/64` exact** for both `LLAMA_MOE_CPU_PF=0` (`max_lp_diff=0.081178`) and `LLAMA_MOE_CPU_PF=1` (`max_lp_diff=0.101094`).
 
 ### Remaining Backlog (Prioritized)
-- **Prefill-prepared MoE cache (Strata prefill-seeding port) + cold-start `share_q`** *(Immediate next session focus above)*
 - **#4:** Eliminate 38x `k_all = ggml_concat(raw_k, comp_k, 2)` copy (`~2.0 ms/step` at `k=6`, `+0.8 to +1.1 t/s`).
 - **#5:** Skip empty CPU splits at scheduler level (`cpu_experts.empty()`, `+0.3 to +0.7 t/s` cold T1, bigger at high hit rates).
 - **#6:** Skip empty Pass 2 in `use_2p` (`fills.empty()`, `+0.1 to +0.3 t/s`).
