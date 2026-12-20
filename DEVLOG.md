@@ -730,6 +730,28 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   - **PCIe H2D & DDR5 utilization per verification step:** Achieved PCIe H2D BW is `25.7 - 26.4 GB/s` (contended with CPU on 2-ch DDR5); PCIe duty cycle is `47.1%` steady `32k`, `58.8%` cold `32k`, `71.7%` cold `50k` (`53.0%` / `66.2%` with `CPU_PF=1`). Active-window DDR5 utilization is `49.2 GB/s (71.8%)` steady `32k` / `38.9 GB/s (56.8%)` cold `50k`, while **full-step average DDR5 utilization is only `24.5 - 26.6 GB/s` (`35.8% - 38.9%` of `68.5 GB/s`)** due to `32.1 - 41.4 ms/step` of `0 GB/s` idle DDR5 during Attention/Router/HC/Launch/Drafter (`~1.05 - 1.30 GB/step` free uncontended `41 GB/s` PCIe/DDR5 slack).
 - **Parity:** Docs-only commit; no code changes.
 
+---
+
+## Commit 45: Add slack-aware per-layer prefetch budgeting to CPU predictor (`src/llama-moe-cache.cpp`)
+
+- **Problem:** In Commit 42 (`LLAMA_MOE_CPU_PF=1`), `next_pf` appended up to 2 experts unconditionally behind layer `il`'s `fills` on `dma.queue`. On heavy-miss layers (`fills >= 3-4` or cold-start layers with `cpu == 0`), `next_pf` spilled past the `~0.35-0.50 ms` next-layer Attention+Router idle DDR5 window, stalling layer `il+1`'s `sel` D2H (`sync_wait` `0.35 -> 2.79 ms/step`) and Pass 1 (`copy_wt` `22.05 -> 28.06 ms/step`, `+6.0 ms/step`) and causing wall-clock decode regression (`44.41 -> 41.56 t/s` on `req_32k.json` T1).
+- **Changes (`src/llama-moe-cache.cpp`, `LLAMA_MOE_CPU_PF=1` opt-in path, default OFF):**
+  - Added deterministic per-layer slack-aware prefetch budgeting (`cpu_predictor::compute_budget(n_fills, n_cpu)`): estimates `t_fills` (`0.39` contended / `0.25 ms` uncontended), `t_cpu` (`0.10 + 0.43 * n_cpu`), and `t_start = max(t_fills, t_pred)` against `t_cpu + slack_ms` (`0.65 ms` default) so heavy-miss and cold-start layers (`budget == 0`) skip both background prediction and `next_pf` H2D, while layers with slack issue Head-priority (`r==0` sorted before `r<=1`) prefetches (`0/1` default via `max_pf=1, n_pf_slots=1`; configurable up to `2` via `LLAMA_MOE_CPU_PF_MAX=2`).
+  - Added `LLAMA_MOE_CPU_PF_BUDGET` (`0`=unconditional, `1`=`fills_cap - n_fills`, `2`=slack `(fills, cpu)` default, `3`=min of both), `_FILLS_CAP`, `_SLACK_MS`, `_TIGHT_RANK`, and opt-in `_L2` (`0`=off default, `1`=zero-`fills` hybrid `L-2` `r==0`, `2`=spare-budget `L-2`, reusing `w_i8[il+1]` via per-layer `ffn_norm` ratio with zero extra weight RAM).
+  - Optimized `next_pf.submit_on_queue()` to use `h2d_batch_fn` (`cudaMemcpyBatchAsync`), specialized `cpu_pf.predict()` with 2-row AVX-512 VNNI unrolling (`vnni_dots_2x<1..6>`), and moved `next_pf.wait_on(backend)` after `promote_prefetched()` so `main_stream` only waits when a reserved prefetch slot is actually promoted.
+- **Measurements (RTX 5090, single-turn T1, `dspark_exp_iq2xxs.gguf`, `--moe-cache-mib 18450`, `--spec-draft-p-min 0.55`, `cs=0.45`, `LLAMA_DSV41_PROF_DECODE=1`):**
+  - `req_32k.json` T1 (512 tok @ 28.5k ctx, 4 interleaved fast-mode pairs):
+    - Baseline (`CPU_PF=0`, 4 runs): `44.17 - 44.75 t/s` (mean `44.41 t/s`, `11,491 ms`, `n=100 total=66.54 ms`, `copy_wt=22.05 ms`, `cpu_run=38.13 ms`, `hit=70.6%`, `misses=27,942`).
+    - Commit 42 unconditional (`BUDGET=0, MAX=2`): `41.56 t/s` (`12,297 ms`, `n=100 total=63.02 ms`, `copy_wt=28.06 ms`, `sync_wait=2.79 ms`, `cpu_run=28.48 ms`, `hit=76.3%`, `prec=84.2%`).
+    - **Slack-aware default (`BUDGET=2, SLACK_MS=0.65, MAX=1, SLOTS=1, RANK=1`, 4 runs):** **`45.16 - 46.32 t/s`** (**mean `45.50 t/s`**, **`+1.09 t/s` / `+2.5%` vs baseline**, **`+3.94 t/s` / `+9.5%` vs Commit 42**; `n=100 total=61.40 - 62.98 ms` (`-4.1 ms/step` / `-6.1%`), `copy_wt=23.98 - 24.85 ms`, `cpu_run=31.40 - 32.18 ms` (`-6.25 ms/step`), `hit=73.4%` (`+2.8 pp`, `-3,517` misses, `-18.8 GiB` PCIe), `prec=86.9%` (`2,212/2,544`)).
+    - Comparisons: `RANK=0` (`r==0` only, `89.1%` prec) scored `44.14 t/s` (`n=100 total=61.00 ms`, `copy_wt=23.39 ms`, `hit=72.9%`); `MAX=2` scored `43.11 t/s` (`s=0.55`) / `42.15 t/s` (`s=0.65`) because 2 experts (`0.52-0.76 ms`) still spill past the `~0.35 ms` Attention window; `BUDGET=1` (`fills_cap=2/3`) underperformed slack `(fills, cpu)` (`40.85 - 41.17 t/s`); hybrid `L-2` (`L2=1` on `fills==0`) triggered on only `1.5-2.1%` of `req_32k` layers (`0.1%` on `req_50k`) for `<=0.1 pp` hit delta while `L2=2` lowered precision (`83.3%`) and raised `sync_wait` (`1.01 -> 1.76 ms`).
+  - `req_50k.json` T1 (99 tok @ 43.6k ctx, interleaved pairs):
+    - Baseline (`CPU_PF=0`): `27.45 - 27.92 t/s` (`3,510 - 3,570 ms`, `hit=56.7%`, `misses=8,705`, `up_tot=54,159 MiB`).
+    - **Slack-aware default (`LLAMA_MOE_CPU_PF=1`):** **`29.82 t/s`** (`3,287 ms`, **`+2.24 t/s` / `+8.1%`** vs paired baseline `27.58 t/s`; `27.78` vs `27.45 t/s` in slow-mode pair; `hit=59.3%`, `+2.6 pp`, `-563` misses, `-3.07 GiB` PCIe, `prec=84.7%` (`394/465`), skipping `401/975` heavy cold-start layers).
+- **Parity (`check_compact_parity.py`):**
+  - `LLAMA_MOE_CPU_PF=0`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.077615`, `mean_lp_diff=0.003065`.
+  - `LLAMA_MOE_CPU_PF=1`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.146778`, `mean_lp_diff=0.003893`.
+
 
 
 

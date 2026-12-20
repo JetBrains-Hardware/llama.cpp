@@ -1700,7 +1700,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        void submit_on_queue(down_dma & d, bool dma_already_synced) {
+        void submit_on_queue(down_dma & d, bool dma_already_synced, down_dma::h2d_batch_fn_t batch_fn = nullptr) {
             if (count == 0 || !d.queue || !ready) {
                 count = 0;
                 return;
@@ -1708,9 +1708,30 @@ struct llama_moe_cache::impl {
             if (!dma_already_synced && d.start) {
                 ggml_backend_event_wait(d.queue.get(), d.start.get());
             }
-            for (int i = 0; i < count; ++i) {
-                const auto & p = parts[i];
-                ggml_backend_tensor_set_async(d.queue.get(), p.bank, p.src, p.offset, p.size);
+            bool batched = false;
+            if (batch_fn != nullptr && count >= 2) {
+                void * dsts[max_parts];
+                const void * srcs[max_parts];
+                size_t sizes[max_parts];
+                bool ok = true;
+                for (int i = 0; i < count; ++i) {
+                    if (parts[i].bank == nullptr || parts[i].bank->data == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    dsts[i]  = (char *) parts[i].bank->data + parts[i].offset;
+                    srcs[i]  = parts[i].src;
+                    sizes[i] = parts[i].size;
+                }
+                if (ok) {
+                    batched = batch_fn(d.queue.get(), dsts, srcs, sizes, (size_t) count);
+                }
+            }
+            if (!batched) {
+                for (int i = 0; i < count; ++i) {
+                    const auto & p = parts[i];
+                    ggml_backend_tensor_set_async(d.queue.get(), p.bank, p.src, p.offset, p.size);
+                }
             }
             ggml_backend_event_record(ready.get(), d.queue.get());
             // Flush Windows WDDM command queue on d.queue immediately so prefetch DMA starts during layer il+1 Attention!
@@ -1731,7 +1752,7 @@ struct llama_moe_cache::impl {
             total_calls++;
         }
 
-        void submit(ggml_backend_t backend, down_dma & d, bool dma_already_synced) {
+        void submit(ggml_backend_t backend, down_dma & d, bool dma_already_synced, down_dma::h2d_batch_fn_t batch_fn = nullptr) {
             if (count == 0) {
                 return;
             }
@@ -1740,7 +1761,7 @@ struct llama_moe_cache::impl {
             if (!dma_already_synced && d.start) {
                 ggml_backend_event_record(d.start.get(), backend);
             }
-            submit_on_queue(d, dma_already_synced);
+            submit_on_queue(d, dma_already_synced, batch_fn);
         }
     } next_pf;
 
@@ -1905,10 +1926,15 @@ struct llama_moe_cache::impl {
     struct cpu_predictor {
         bool enabled = false;
         int  mode    = 1; // 1=GPU VRAM reserved slots, 2=CPU L3 prefetch only, 3=both
-        int  n_pf_slots = 2;
-        int  max_pf  = 2;
-        int  max_rank = 1; // 0=top-1 (87.6% prec), 1=top-2 (81.2% prec), 2=top-3 (73.5% prec)
+        int  n_pf_slots = 1;
+        int  max_pf  = 1;
+        int  max_rank = 1; // 0=top-1 (89% prec), 1=top-2 (86-87% prec, r==0 sorted first)
+        int  tight_rank = -1; // optional rank cap when per-layer budget == 1 (-1 = use max_rank)
         int  min_votes = 1;
+        int  budget_mode = 2; // 0=unconditional, 1=fills_cap-n_fills, 2=slack(fills,cpu), 3=min(fills_cap,slack)
+        int  fills_cap = 3;
+        float slack_ms = 0.65f;
+        int  l2_mode = 0; // 0=off, 1=hybrid L-2 (r==0) on fills==0 with spare budget, 2=any layer with spare budget
         bool bias_on_logits = false;
         int32_t n_embd   = 0;
         int32_t n_expert = 0;
@@ -1918,12 +1944,15 @@ struct llama_moe_cache::impl {
         std::vector<std::vector<float>>  w_sc;
         std::vector<std::vector<float>>  w_sum;
         std::vector<std::vector<float>>  bias;
+        std::vector<std::vector<float>>  norm_ratio; // [il][n_embd] = ffn_norm[il+1] / ffn_norm[il] for zero-RAM L-2 reuse
         std::vector<float> act_copy; // private copy of [n_tok, n_embd] for background worker
 
         // Background worker state (100% race-free: kicked after dma.submit(), waited before next layer's copy)
         struct job {
             int32_t il = -1;
             int32_t n_tok = 0;
+            int32_t budget = 0;
+            int32_t n_fills = 0;
             ggml_backend_t backend = nullptr;
             bool had_dma = false;
         };
@@ -1943,24 +1972,60 @@ struct llama_moe_cache::impl {
 
         // Stats
         std::atomic<int64_t> tot_preds{0}, tot_hits{0}, tot_calls{0};
+        std::atomic<int64_t> tot_skips{0}, tot_b1{0}, tot_b2{0}, tot_l2_preds{0}, tot_layers{0};
         double tot_pred_us = 0.0;
         double tot_wait_us = 0.0;
+
+        int32_t compute_budget(int32_t n_fills, int32_t n_cpu) const {
+            if (budget_mode == 0) {
+                return max_pf;
+            }
+            int32_t b_cap = max_pf;
+            if (budget_mode == 1 || budget_mode == 3) {
+                b_cap = std::clamp(fills_cap - n_fills, 0, max_pf);
+            }
+            int32_t b_slack = max_pf;
+            if (budget_mode == 2 || budget_mode == 3) {
+                // Conservative per-layer slack model:
+                // Only budget n_pf experts when fills + next_pf fits inside cpu_run + next-layer Attn slack
+                // without spilling past the ~0.35 ms Attention window into copy_wt / sel D2H sync_wait.
+                const float t_fills = (float) n_fills * (n_cpu > 0 ? 0.39f : 0.25f);
+                const float t_cpu   = 0.10f + (float) n_cpu * 0.43f;
+                const float t_pred  = (n_cpu == 0) ? 0.24f : 0.40f;
+                const float t_start = std::max(t_fills, t_pred);
+                const float rem_ms  = (t_cpu + slack_ms) - t_start;
+                const float pf_unit = (n_cpu == 0) ? 0.26f : 0.38f;
+                b_slack = rem_ms > 0.0f ? std::clamp((int32_t) std::floor(rem_ms / pf_unit), 0, max_pf) : 0;
+            }
+            return std::min(b_cap, b_slack);
+        }
 
         void init(const llama_model & model, std::function<void(const job &)> fn) {
             const char * e = std::getenv("LLAMA_MOE_CPU_PF");
             enabled = e != nullptr && std::atoi(e) != 0;
             if (!enabled) return;
-            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_MODE"))  mode       = std::atoi(v);
-            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_SLOTS")) n_pf_slots = std::max(0, std::atoi(v));
-            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_MAX"))   max_pf     = std::max(1, std::atoi(v));
-            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_RANK"))  max_rank   = std::clamp(std::atoi(v), 0, 5);
-            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_VOTES")) min_votes  = std::max(1, std::atoi(v));
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_MODE"))       mode        = std::atoi(v);
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_SLOTS"))      n_pf_slots  = std::max(0, std::atoi(v));
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_MAX"))        max_pf      = std::max(0, std::atoi(v));
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_RANK"))       max_rank    = std::clamp(std::atoi(v), 0, 5);
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_TIGHT_RANK")) tight_rank  = std::clamp(std::atoi(v), -1, 5);
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_VOTES"))      min_votes   = std::max(1, std::atoi(v));
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_BUDGET"))     budget_mode = std::atoi(v);
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_FILLS_CAP"))  fills_cap   = std::max(0, std::atoi(v));
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_SLACK_MS"))   slack_ms    = std::max(0.0f, (float) std::atof(v));
+            if (const char * v = std::getenv("LLAMA_MOE_CPU_PF_L2"))         l2_mode     = std::atoi(v);
+            if (std::getenv("LLAMA_MOE_CPU_PF_SLOTS") == nullptr) {
+                n_pf_slots = std::max(n_pf_slots, max_pf + (l2_mode > 0 ? 1 : 0));
+            }
             bias_on_logits = model.hparams.router_bias_on_logits;
             const size_t nl = model.layers.size();
             w_i8.resize(nl);
             w_sc.resize(nl);
             w_sum.resize(nl);
             bias.resize(nl);
+            if (l2_mode > 0) {
+                norm_ratio.resize(nl);
+            }
             size_t total_b = 0;
             std::vector<float> fn_cur, fn_nxt, wg;
             for (size_t il = 0; il + 1 < nl; ++il) {
@@ -1979,6 +2044,9 @@ struct llama_moe_cache::impl {
                 std::vector<float> ratio(n_embd);
                 for (int32_t j = 0; j < n_embd; ++j) {
                     ratio[j] = (std::fabs(fn_cur[j]) > 1e-12f) ? (fn_nxt[j] / fn_cur[j]) : 0.0f;
+                }
+                if (l2_mode > 0) {
+                    norm_ratio[il] = ratio;
                 }
                 w_i8[il].resize(wg.size());
                 w_sc[il].resize(n_expert);
@@ -2030,8 +2098,8 @@ struct llama_moe_cache::impl {
                         cv_done.notify_one();
                     }
                 });
-                LLAMA_LOG_INFO("MoE CPU predictor: enabled (mode=%d, slots=%d, max_pf=%d, max_rank=%d, min_votes=%d, %.1f MiB INT8 L3-fit routers, bg thread)\n",
-                    mode, n_pf_slots, max_pf, max_rank, min_votes, total_b / (1024.0 * 1024.0));
+                LLAMA_LOG_INFO("MoE CPU predictor: enabled (mode=%d, slots=%d, max_pf=%d, max_rank=%d, tight_rank=%d, min_votes=%d, budget=%d, fills_cap=%d, slack_ms=%.2f, l2=%d, %.1f MiB INT8 L3-fit routers, bg thread)\n",
+                    mode, n_pf_slots, max_pf, max_rank, tight_rank, min_votes, budget_mode, fills_cap, slack_ms, l2_mode, total_b / (1024.0 * 1024.0));
             } else {
                 enabled = false;
             }
@@ -2065,21 +2133,49 @@ struct llama_moe_cache::impl {
                 cv_work.notify_one();
                 worker.join();
             }
-            if (tot_calls.load() > 0) {
+            if (tot_calls.load() > 0 || tot_skips.load() > 0) {
                 const int64_t c = tot_calls.load();
                 const int64_t p = tot_preds.load();
                 const int64_t h = tot_hits.load();
-                LLAMA_LOG_INFO("[PROF_DEC cpu_pf] calls=%lld preds=%lld hits=%lld (prec=%.1f%%) | avg_pred=%.1f us/L (%.2f ms/39L) | bg_wait=%.2f ms/39L\n",
-                    (long long) c, (long long) p, (long long) h, p ? 100.0 * h / p : 0.0,
-                    tot_pred_us / c, 39.0 * (tot_pred_us / c) / 1000.0, 39.0 * (tot_wait_us / c) / 1000.0);
+                LLAMA_LOG_INFO("[PROF_DEC cpu_pf] calls=%lld skips=%lld (b1=%lld b2=%lld l2=%lld) preds=%lld hits=%lld (prec=%.1f%%) | avg_pred=%.1f us/L (%.2f ms/39L) | bg_wait=%.2f ms/39L\n",
+                    (long long) c, (long long) tot_skips.load(), (long long) tot_b1.load(), (long long) tot_b2.load(), (long long) tot_l2_preds.load(),
+                    (long long) p, (long long) h, p ? 100.0 * h / p : 0.0,
+                    c ? tot_pred_us / c : 0.0, c ? 39.0 * (tot_pred_us / c) / 1000.0 : 0.0, c ? 39.0 * (tot_wait_us / c) / 1000.0 : 0.0);
             }
         }
 
+#if defined(__AVX512VNNI__) || defined(_MSC_VER)
+        template <int NTOK>
+        static void vnni_dots_2x(const int8_t * wrow0, const int8_t * wrow1, const uint8_t * act_u8, int32_t nd,
+                                 float s0, float sum0, float s1, float sum1,
+                                 const float * x_sc, const float * x_min, float * dots0, float * dots1) {
+            __m512i acc0[NTOK], acc1[NTOK];
+            for (int t = 0; t < NTOK; ++t) {
+                acc0[t] = _mm512_setzero_si512();
+                acc1[t] = _mm512_setzero_si512();
+            }
+            for (int32_t j = 0; j + 64 <= nd; j += 64) {
+                const __m512i vw0 = _mm512_loadu_si512((const __m512i *) (wrow0 + j));
+                const __m512i vw1 = _mm512_loadu_si512((const __m512i *) (wrow1 + j));
+                for (int t = 0; t < NTOK; ++t) {
+                    const __m512i vx = _mm512_loadu_si512((const __m512i *) (act_u8 + (size_t) t * nd + j));
+                    acc0[t] = _mm512_dpbusd_epi32(acc0[t], vx, vw0);
+                    acc1[t] = _mm512_dpbusd_epi32(acc1[t], vx, vw1);
+                }
+            }
+            for (int t = 0; t < NTOK; ++t) {
+                dots0[t] = s0 * (x_sc[t] * (float) _mm512_reduce_add_epi32(acc0[t]) + x_min[t] * sum0);
+                dots1[t] = s1 * (x_sc[t] * (float) _mm512_reduce_add_epi32(acc1[t]) + x_min[t] * sum1);
+            }
+        }
+#endif
+
         // Fast AVX-512 VNNI INT8xUINT8 GEMM: W_pred[il] [n_expert, n_embd] INT8 x act [n_tok, n_embd] UINT8 -> top misses
         void predict(int32_t il, const float * act, int32_t n_tok, const int32_t * next_slots, int32_t cap_slots,
-                     const float * next_crf, std::vector<int32_t> & out_exps) {
+                     const float * next_crf, std::vector<int32_t> & out_exps, int32_t rank_ovr = -1, int32_t limit_ovr = -1) {
             out_exps.clear();
-            if (!enabled || il < 0 || (size_t) il >= w_i8.size() || w_i8[il].empty() || n_tok <= 0 || n_tok > 8) {
+            const int32_t lim = limit_ovr >= 0 ? limit_ovr : max_pf;
+            if (!enabled || lim <= 0 || il < 0 || (size_t) il >= w_i8.size() || w_i8[il].empty() || n_tok <= 0 || n_tok > 8) {
                 return;
             }
             const int64_t t0 = ggml_time_us();
@@ -2089,7 +2185,7 @@ struct llama_moe_cache::impl {
             const float  * B  = bias[il].empty() ? nullptr : bias[il].data();
             const int32_t ne = n_expert;
             const int32_t nd = n_embd;
-            const int32_t k_top = max_rank + 1;
+            const int32_t k_top = (rank_ovr >= 0 ? std::clamp(rank_ovr, 0, 5) : max_rank) + 1;
 
             // Quantize act [n_tok, nd] to uint8_t (0..255) once (~2 us) for 64-MAC/clk AVX-512 VNNI dpbusd
             static thread_local std::vector<uint8_t> act_u8;
@@ -2122,32 +2218,7 @@ struct llama_moe_cache::impl {
                 }
             }
 
-            for (int32_t e = 0; e < ne; ++e) {
-                const int8_t * wrow = W + (size_t) e * nd;
-                const float row_s = S[e];
-                const float row_sum = RS[e];
-                float dots[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-#if defined(__AVX512VNNI__) || defined(_MSC_VER)
-                __m512i acc[8];
-                for (int32_t t = 0; t < n_tok; ++t) acc[t] = _mm512_setzero_si512();
-                int32_t j = 0;
-                for (; j + 64 <= nd; j += 64) {
-                    const __m512i vw = _mm512_loadu_si512((const __m512i *) (wrow + j));
-                    for (int32_t t = 0; t < n_tok; ++t) {
-                        const __m512i vx = _mm512_loadu_si512((const __m512i *) (act_u8.data() + (size_t) t * nd + j));
-                        acc[t] = _mm512_dpbusd_epi32(acc[t], vx, vw);
-                    }
-                }
-                for (int32_t t = 0; t < n_tok; ++t) {
-                    const int32_t idot = _mm512_reduce_add_epi32(acc[t]);
-                    dots[t] = row_s * (x_sc[t] * (float) idot + x_min[t] * row_sum);
-                }
-#else
-                for (int32_t j = 0; j < nd; ++j) {
-                    const float wv = (float) wrow[j] * row_s;
-                    for (int32_t t = 0; t < n_tok; ++t) dots[t] += wv * act[(size_t) t * nd + j];
-                }
-#endif
+            auto update_top = [&](int32_t e, const float * dots) {
                 const float bv = B ? B[e] : 0.0f;
                 for (int32_t t = 0; t < n_tok; ++t) {
                     float sc;
@@ -2169,6 +2240,54 @@ struct llama_moe_cache::impl {
                         top_id[t][r] = e;
                     }
                 }
+            };
+
+            int32_t e = 0;
+#if defined(__AVX512VNNI__) || defined(_MSC_VER)
+            if (n_tok >= 1 && n_tok <= 6) {
+                for (; e + 1 < ne; e += 2) {
+                    const int8_t * w0 = W + (size_t) e * nd;
+                    const int8_t * w1 = w0 + nd;
+                    float d0[8], d1[8];
+                    switch (n_tok) {
+                        case 1: vnni_dots_2x<1>(w0, w1, act_u8.data(), nd, S[e], RS[e], S[e+1], RS[e+1], x_sc, x_min, d0, d1); break;
+                        case 2: vnni_dots_2x<2>(w0, w1, act_u8.data(), nd, S[e], RS[e], S[e+1], RS[e+1], x_sc, x_min, d0, d1); break;
+                        case 3: vnni_dots_2x<3>(w0, w1, act_u8.data(), nd, S[e], RS[e], S[e+1], RS[e+1], x_sc, x_min, d0, d1); break;
+                        case 4: vnni_dots_2x<4>(w0, w1, act_u8.data(), nd, S[e], RS[e], S[e+1], RS[e+1], x_sc, x_min, d0, d1); break;
+                        case 5: vnni_dots_2x<5>(w0, w1, act_u8.data(), nd, S[e], RS[e], S[e+1], RS[e+1], x_sc, x_min, d0, d1); break;
+                        case 6: vnni_dots_2x<6>(w0, w1, act_u8.data(), nd, S[e], RS[e], S[e+1], RS[e+1], x_sc, x_min, d0, d1); break;
+                    }
+                    update_top(e, d0);
+                    update_top(e + 1, d1);
+                }
+            }
+#endif
+            for (; e < ne; ++e) {
+                const int8_t * wrow = W + (size_t) e * nd;
+                const float row_s = S[e];
+                const float row_sum = RS[e];
+                float dots[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+#if defined(__AVX512VNNI__) || defined(_MSC_VER)
+                __m512i acc[8];
+                for (int32_t t = 0; t < n_tok; ++t) acc[t] = _mm512_setzero_si512();
+                for (int32_t j = 0; j + 64 <= nd; j += 64) {
+                    const __m512i vw = _mm512_loadu_si512((const __m512i *) (wrow + j));
+                    for (int32_t t = 0; t < n_tok; ++t) {
+                        const __m512i vx = _mm512_loadu_si512((const __m512i *) (act_u8.data() + (size_t) t * nd + j));
+                        acc[t] = _mm512_dpbusd_epi32(acc[t], vx, vw);
+                    }
+                }
+                for (int32_t t = 0; t < n_tok; ++t) {
+                    const int32_t idot = _mm512_reduce_add_epi32(acc[t]);
+                    dots[t] = row_s * (x_sc[t] * (float) idot + x_min[t] * row_sum);
+                }
+#else
+                for (int32_t j = 0; j < nd; ++j) {
+                    const float wv = (float) wrow[j] * row_s;
+                    for (int32_t t = 0; t < n_tok; ++t) dots[t] += wv * act[(size_t) t * nd + j];
+                }
+#endif
+                update_top(e, dots);
             }
 
             static thread_local std::vector<int32_t> votes, brank, cands;
@@ -2193,20 +2312,27 @@ struct llama_moe_cache::impl {
                 return next_crf[a] > next_crf[b];
             });
             for (int32_t e : cands) {
-                if (votes[e] >= min_votes && (int) out_exps.size() < max_pf) {
+                if (votes[e] >= min_votes && (int) out_exps.size() < lim) {
                     out_exps.push_back(e);
                 }
             }
             for (int32_t e : cands) { votes[e] = 0; brank[e] = 999; }
 
-            tot_pred_us += (double) (ggml_time_us() - t0);
-            const int64_t c = ++tot_calls;
-            if (c % 1950 == 0) {
+            const double dt_us = (double) (ggml_time_us() - t0);
+            tot_pred_us += dt_us;
+            ++tot_calls;
+        }
+
+        void log_progress_if_due() {
+            const int64_t l = ++tot_layers;
+            if (l % 975 == 0) {
+                const int64_t c = tot_calls.load();
                 const int64_t p = tot_preds.load();
                 const int64_t h = tot_hits.load();
-                LLAMA_LOG_INFO("[PROF_DEC cpu_pf] calls=%lld preds=%lld hits=%lld (prec=%.1f%%) | avg_pred=%.1f us/L (%.2f ms/39L) | bg_wait=%.2f ms/39L\n",
-                    (long long) c, (long long) p, (long long) h, p ? 100.0 * h / p : 0.0,
-                    tot_pred_us / c, 39.0 * (tot_pred_us / c) / 1000.0, 39.0 * (tot_wait_us / c) / 1000.0);
+                LLAMA_LOG_INFO("[PROF_DEC cpu_pf] layers=%lld calls=%lld skips=%lld (b1=%lld b2=%lld l2=%lld) preds=%lld hits=%lld (prec=%.1f%%) | avg_pred=%.1f us/L (%.2f ms/39L) | bg_wait=%.2f ms/39L\n",
+                    (long long) l, (long long) c, (long long) tot_skips.load(), (long long) tot_b1.load(), (long long) tot_b2.load(), (long long) tot_l2_preds.load(),
+                    (long long) p, (long long) h, p ? 100.0 * h / p : 0.0,
+                    c ? tot_pred_us / c : 0.0, c ? 39.0 * (tot_pred_us / c) / 1000.0 : 0.0, c ? 39.0 * (tot_wait_us / c) / 1000.0 : 0.0);
             }
         }
     } cpu_pf;
@@ -2947,42 +3073,93 @@ struct llama_moe_cache::impl {
 
         // Initialize opt-in CPU cross-layer predictor (LLAMA_MOE_CPU_PF=1) with background worker
         cpu_pf.init(model, [this](const cpu_predictor::job & j) {
-            if (j.il < 0 || j.il + 1 >= (int32_t) layers.size()) return;
+            if (j.budget <= 0 || j.il < 0 || j.il + 1 >= (int32_t) layers.size()) return;
             const layer & nl = layers[j.il + 1];
             if (nl.ig < 0 || nl.owner < 0 || nl.experts.empty()) return;
             group & ng = groups[nl.ig];
             const int32_t * next_slots = ng.lru.slot_map[nl.owner];
             const float   * next_crf   = ng.lru.crf.data() + (size_t) nl.owner * ng.lru.n_expert;
             static thread_local std::vector<int32_t> pred_exps;
-            cpu_pf.predict(j.il, cpu_pf.act_copy.data(), j.n_tok, next_slots, ng.lru.n_slots, next_crf, pred_exps);
-            if ((cpu_pf.mode & 1) && ng.lru.n_pf_reserved > 0 && !pred_exps.empty()) {
-                bool all_pinned = true;
-                for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
-                    if (reader && !pins.has(nl.experts[ip])) { all_pinned = false; break; }
+            const int32_t rank_ovr = (j.budget == 1 && cpu_pf.tight_rank >= 0) ? cpu_pf.tight_rank : cpu_pf.max_rank;
+            cpu_pf.predict(j.il, cpu_pf.act_copy.data(), j.n_tok, next_slots, ng.lru.n_slots, next_crf, pred_exps, rank_ovr, j.budget);
+            int32_t n_staged = 0;
+            size_t pf_bytes = 0;
+            auto stage_target = [&](const layer & tl, group & tg, const std::vector<int32_t> & exps, int32_t lim, int32_t preserve_owner, bool is_l2) {
+                if (lim <= 0 || tg.lru.n_pf_reserved <= 0 || exps.empty()) return 0;
+                for (size_t ip = 0; ip < tl.experts.size(); ++ip) {
+                    if (reader && !pins.has(tl.experts[ip])) return 0;
                 }
-                if (all_pinned) {
-                    const int32_t n_do = std::min<int32_t>((int32_t) pred_exps.size(), ng.lru.n_pf_reserved);
-                    size_t pf_bytes = 0;
-                    for (int32_t p = 0; p < n_do; ++p) {
-                        const int32_t ex = pred_exps[p];
-                        const int32_t slot = ng.lru.pf_slots[p];
-                        ng.lru.pf_held[p] = { nl.owner, ex };
-                        for (size_t ip = 0; ip < nl.experts.size(); ++ip) {
-                            const ggml_tensor * w = nl.experts[ip];
-                            ggml_tensor * bank = ng.banks[ip];
-                            const size_t expert_size = w->nb[2];
-                            const uint8_t * psrc = (const uint8_t *) w->data + (size_t) ex * expert_size;
-                            if (next_pf.count < next_layer_prefetch::max_parts) {
-                                next_pf.parts[next_pf.count++] = { bank, psrc, (size_t) slot * expert_size, expert_size };
-                                pf_bytes += expert_size;
-                            }
+                int32_t done = 0;
+                for (int32_t ex : exps) {
+                    if (done >= lim) break;
+                    bool already_held = false;
+                    for (int32_t p = 0; p < tg.lru.n_pf_reserved; ++p) {
+                        if (tg.lru.pf_held[p].first == tl.owner && tg.lru.pf_held[p].second == ex) {
+                            already_held = true;
+                            break;
                         }
-                        cpu_pf.tot_preds++;
                     }
-                    next_pf.total_experts += (size_t) n_do;
+                    if (already_held) continue;
+                    int32_t pick = -1;
+                    for (int32_t p = 0; p < tg.lru.n_pf_reserved; ++p) {
+                        if (tg.lru.pf_held[p].first < 0) { pick = p; break; }
+                    }
+                    if (pick < 0) {
+                        for (int32_t p = 0; p < tg.lru.n_pf_reserved; ++p) {
+                            const int32_t held_il = tg.lru.pf_held[p].first;
+                            if (held_il != tl.owner && held_il != preserve_owner) { pick = p; break; }
+                        }
+                    }
+                    if (pick < 0) break;
+                    const int32_t slot = tg.lru.pf_slots[pick];
+                    tg.lru.pf_held[pick] = { tl.owner, ex };
+                    for (size_t ip = 0; ip < tl.experts.size(); ++ip) {
+                        const ggml_tensor * w = tl.experts[ip];
+                        ggml_tensor * bank = tg.banks[ip];
+                        const size_t expert_size = w->nb[2];
+                        const uint8_t * psrc = (const uint8_t *) w->data + (size_t) ex * expert_size;
+                        if (next_pf.count < next_layer_prefetch::max_parts) {
+                            next_pf.parts[next_pf.count++] = { bank, psrc, (size_t) slot * expert_size, expert_size };
+                            pf_bytes += expert_size;
+                        }
+                    }
+                    cpu_pf.tot_preds++;
+                    if (is_l2) cpu_pf.tot_l2_preds++;
+                    done++;
+                }
+                return done;
+            };
+            if ((cpu_pf.mode & 1) && ng.lru.n_pf_reserved > 0) {
+                n_staged += stage_target(nl, ng, pred_exps, j.budget, nl.owner, false);
+                // Optional hybrid L-2 (r==0, ~80% prec) when L-1 leaves spare budget
+                const int32_t rem = j.budget - n_staged;
+                const bool allow_l2 = (cpu_pf.l2_mode == 1 && j.n_fills == 0) || (cpu_pf.l2_mode >= 2);
+                if (allow_l2 && rem > 0 && j.il + 2 < (int32_t) layers.size() &&
+                        (size_t) j.il < cpu_pf.norm_ratio.size() && !cpu_pf.norm_ratio[j.il].empty()) {
+                    const layer & nl2 = layers[j.il + 2];
+                    if (nl2.ig >= 0 && nl2.owner >= 0 && !nl2.experts.empty()) {
+                        group & ng2 = groups[nl2.ig];
+                        const int32_t nd = cpu_pf.n_embd;
+                        static thread_local std::vector<float> act_l2;
+                        if ((int32_t) act_l2.size() < j.n_tok * nd) act_l2.resize((size_t) j.n_tok * nd);
+                        const float * nr = cpu_pf.norm_ratio[j.il].data();
+                        for (int32_t t = 0; t < j.n_tok; ++t) {
+                            const float * src = cpu_pf.act_copy.data() + (size_t) t * nd;
+                            float * dst = act_l2.data() + (size_t) t * nd;
+                            for (int32_t k = 0; k < nd; ++k) dst[k] = src[k] * nr[k];
+                        }
+                        static thread_local std::vector<int32_t> pred_l2;
+                        const int32_t * slots2 = ng2.lru.slot_map[nl2.owner];
+                        const float   * crf2   = ng2.lru.crf.data() + (size_t) nl2.owner * ng2.lru.n_expert;
+                        cpu_pf.predict(j.il + 1, act_l2.data(), j.n_tok, slots2, ng2.lru.n_slots, crf2, pred_l2, 0, rem);
+                        n_staged += stage_target(nl2, ng2, pred_l2, rem, nl.owner, true);
+                    }
+                }
+                if (n_staged > 0) {
+                    next_pf.total_experts += (size_t) n_staged;
                     next_pf.total_bytes   += pf_bytes;
                     if (next_pf.count > 0) {
-                        next_pf.submit_on_queue(dma, j.had_dma);
+                        next_pf.submit_on_queue(dma, j.had_dma, h2d_batch_fn);
                     }
                 }
             }
@@ -4073,10 +4250,10 @@ struct llama_moe_cache::impl {
         }
 
         // If layer il-1 prefetched experts into our reserved prefetch slots, promote confirmed hits in O(1) (0 eviction on wrong guesses!)
+        size_t pf_promoted = 0;
         if (cpu_pf.enabled && (cpu_pf.mode & 1) && g.lru.n_pf_reserved > 0) {
-            next_pf.wait_on(backend);
-            const size_t prom = g.lru.promote_prefetched(l.owner, ids.data(), ids.size());
-            cpu_pf.tot_hits += (int64_t) prom;
+            pf_promoted = g.lru.promote_prefetched(l.owner, ids.data(), ids.size());
+            cpu_pf.tot_hits += (int64_t) pf_promoted;
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -4105,8 +4282,10 @@ struct llama_moe_cache::impl {
         }
         const int64_t t_c3 = do_prof ? ggml_time_us() : 0;
 
-        // GPU-side stream wait (no host stall) on any in-flight async prefetch from layer il-1 before writing/reading slots
-        next_pf.wait_on(backend);
+        // GPU-side stream wait on in-flight prefetch only when a reserved slot was promoted or legacy pf_ids path is active
+        if (!cpu_pf.enabled || pf_promoted > 0 || !pf_ids.empty()) {
+            next_pf.wait_on(backend);
+        }
         const int64_t t_c4 = do_prof ? ggml_time_us() : 0;
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
@@ -4265,12 +4444,19 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // Plan async next-layer prefetch for il + 1 (if predicted IDs were computed in this layer's router split)
+        // Plan async next-layer prefetch for il + 1 with per-layer slack-aware budgeting
         if (has_cpu_act && il + 1 < (int32_t) layers.size()) {
-            // Copy pinned activation to worker's private buffer (~10 us) and schedule kick AFTER dma.submit()
-            memcpy(cpu_pf.act_copy.data(), act_pin->data, (size_t) n_tokens * cpu_pf.n_embd * sizeof(float));
-            cpu_pf.next_job = { il, (int32_t) n_tokens, backend, false };
-            cpu_pf.pending_kick = true;
+            const int32_t pf_budget = cpu_pf.compute_budget((int32_t) fills.size(), (int32_t) cpu.size());
+            if (pf_budget > 0) {
+                if (pf_budget == 1) cpu_pf.tot_b1++; else cpu_pf.tot_b2++;
+                // Copy pinned activation to worker's private buffer (~10 us) and schedule kick AFTER dma.submit()
+                memcpy(cpu_pf.act_copy.data(), act_pin->data, (size_t) n_tokens * cpu_pf.n_embd * sizeof(float));
+                cpu_pf.next_job = { il, (int32_t) n_tokens, pf_budget, (int32_t) fills.size(), backend, false };
+                cpu_pf.pending_kick = true;
+            } else {
+                cpu_pf.tot_skips++;
+            }
+            cpu_pf.log_progress_if_due();
         }
 
         if (!pf_ids.empty() && il + 1 < (int32_t) layers.size()) {
@@ -5272,7 +5458,7 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
         pimpl->dma.submit(backend, graph, sched, pimpl->h2d_batch_fn);
     }
     if (pimpl->next_pf.count) {
-        pimpl->next_pf.submit(backend, pimpl->dma, had_dma);
+        pimpl->next_pf.submit(backend, pimpl->dma, had_dma, pimpl->h2d_batch_fn);
     }
     if (pimpl->cpu_pf.pending_kick) {
         pimpl->cpu_pf.pending_kick = false;
