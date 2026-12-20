@@ -815,6 +815,12 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   - **Part B (Real T1 `FORCE_HIT=0`, post-Commit 47):** `req_32k` `PF=0` (`70.54 ms/step` steady): `GPU Compute ONLY 14.94 ms (21.2%)`, `PCIe H2D ONLY 28.04 ms (39.8%)`, `OVERLAPPED 4.28 ms (6.1%)` (Pass-1 `MMVQ_MOE` overlaps `66 - 84%` with `dma.queue` H2D!), `BOTH GPU & PCIe IDLE 23.28 ms (33.0%)` (Engram sync NVMe `5.66 ms` + CPU FFN overhang `5.13 ms` + 40x double-D2H `3.93 ms` + Split `3*il+3` launch/9% recaptures `2.25 ms` + WDDM `dma.ready` wakeup `1.43 ms` + DFlash D2H->H2D bounce `1.11 ms`); Active DDR5 `41.1 GB/s (60.0%)`, Full-Step Avg `21.84 GB/s (31.9%)` (`cobol50k` `26.61 GB/s` / `38.9%`).
 - **Parity:** Docs-only commit; worktree source code is bit-identical to Commit 47 (`06076ad78`, `64/64` parity verified).
 
+---
+
+## Commit 51: Clarify reconciliations and legends in `BOTTLENECK-AUDIT-decode.md` (`BOTTLENECK-AUDIT-decode.md`)
+
+- Added Table 2A-bis reconciling `Steady sched`, true steady wall (no `nsys`, from `tg_3s`), and `nsys` CUPTI node-trace wall (`+1.24 - 2.49 ms/step` overhead); documented the `41` vs `121` split structure; clarified `dspark` accounting, Mode-2 expert-dedup variance, and raw-vs-net PDL timings in Tables 2B/2C; reconciled `PROF_DEC sched` vs `nsys` wall, `cpu_run` placement, `PCIe IDLE` vs `DDR5 IDLE`, and `PF=1` `ms/step` vs `t/s` in Table 3A; and added an additivity note for Section 4 cumulative projections.
+
 
 
 

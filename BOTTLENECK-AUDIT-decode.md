@@ -58,13 +58,15 @@ Before interpreting any kernel breakdown, this audit uncovered two severe system
 
 ## 2. Part A: 100% VRAM-Hit / Skip-Missing-Experts Floor (Post-Commit 47)
 
-### Legend & Column Definitions (Tables 2A & 2B)
+### Legend & Column Definitions (Tables 2A, 2A-bis & 2B)
+- **Split structure (`41 splits` vs `121 splits`):** When `--moe-cache-cpu-share 0.0`, the target 40-layer graph has **41 GPU splits** (split 0 = embed + layer 0 Attn/Router; splits `1..40` = each layer's GPU MoE + next layer's Attn/Router, with a `moe_copy` host-GPU sync boundary before every layer's MoE). When `--moe-cache-cpu-share 0.45`, each layer is split into **3 splits** = **121 total splits (81 GPU + 40 CPU)**: Split `3*il+1` (GPU MoE Pass 1 + Pass 2), Split `3*il+2` (16-thread AVX-512 CPU MoE, running concurrently with Split `3*il+1`), and Split `3*il+3` (GPU merge + shared expert + HC post + layer `il+1` Attn/Router).
 - **Mode 1 (`LLAMA_MOE_FORCE_HIT=1`, skip missing experts):** Sets `fills.clear(); cpu.clear();`, leaves `cpu_map` all `-1`, and maps non-resident experts to `-1` in `slot_map_2p`. With `FILL=0.0`, **0%** of routed experts run (pure dense + attention + glue + empty-`MUL_MAT_ID` + host-sync floor). With `FILL=0.10`, only the 10% pre-warmed resident hits (~9 - 13%) run.
 - **Mode 2 (`LLAMA_MOE_FORCE_HIT=2`, force 100% VRAM hit):** With `FILL=1.0`, maps every selected expert to a valid resident VRAM slot `(il * 47 + e * 13) % main_cap()` with 0 PCIe fills and 0 CPU experts (all 6 experts/token run on GPU from VRAM).
 - **Fixed `k=6`:** Runs `dspark_exp_iq2xxs.gguf` with `--spec-draft-n-max 5 --spec-draft-p-min 0.0` so every drafted verify step executes `k=6` tokens (1 anchor + 5 draft tokens), isolating batch-6 GPU scaling without gibberish-induced acceptance variance.
-- **`sched` (`copy_wt`, `cpu_run`, `gpu_launch`, `copy_inp+pf_inp`):** Steady-state (`n=100..250`) averages from `[PROF_DEC sched]` with CUDA graphs ON.
-- **`GPU_kern_union`:** Exact merged union of all GPU kernel intervals per step from CUPTI `nsys` (`sum` of all non-overlapped kernel categories).
-- **`GPU_IDLE`:** Exact `Wall/step - GPU_kern_union` (time where **zero** GPU kernels are running on the RTX 5090).
+- **`Steady sched` (`copy_wt`, `cpu_run`, `gpu_launch`, `copy_inp+pf_inp`):** Steady-state (`n=100..250`) averages from `[PROF_DEC sched]` with CUDA graphs ON. **Crucially, `sched` times ONLY `ggml_backend_sched_compute_splits()` for the 40-layer target model** -- starting *after* `set_inputs` (Engram) and stopping the instant the CPU launches the final split (Split 41 / 121) asynchronously on CUDA, **before** `tail_sync` waits for `lm_head` + `argmax` + D2H to finish on GPU, and **excluding** `dspark`'s own context/scheduler.
+- **`Steady Wall`:** Full end-to-end step-to-step wall time (`step t` -> `step t+1`), including target `sched` + `tail_sync` + `dspark` draft + DFlash feature copy + `set_inputs`/Engram/verify loop (plus CUPTI node-tracing overhead on rows tagged `*(nsys)*`; see Table 2A-bis for the exact reconciliation).
+- **`GPU_kern_union`:** Exact merged union of all GPU kernel intervals per step from CUPTI `nsys` (`sum` of all non-overlapped kernel categories, covering both target 40L and `dspark` 3L GPU kernels).
+- **`GPU_IDLE`:** Exact `Wall/step - GPU_kern_union` (time where **zero** GPU kernels are executing on the RTX 5090).
 
 ### Table 2A: Wall-Clock Floor Across `k=1` vs `k=6`, Mode 1 vs Mode 2, `cs=0.0` (41 splits) vs `cs=0.45` (121 splits)
 
@@ -72,16 +74,30 @@ Before interpreting any kernel breakdown, this audit uncovered two severe system
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `req_32k` `k=1`, `cs=0.0` (0% exp, all `-1`) | Mode 1 (`0.0`) | 41 | **14.95** | 14.50 | 0.00 | 0.28 | 0.15 | 0.00 | **17.08** *(nsys)* | 60.44 |
 | `req_32k` `k=1`, `cs=0.0` (~13% cached hits) | Mode 1 (`0.1`) | 41 | **15.08** | 14.64 | 0.00 | 0.27 | 0.16 | 0.00 | **16.82** | 59.44 |
-| `req_32k` `k=1`, `cs=0.0` (100% hit, 240 exp) | Mode 2 (`1.0`) | 41 | **15.81** | 15.36 | 0.00 | 0.27 | 0.15 | 0.00 | **17.94** *(nsys)* | 53.91 (`tg_3s 58.97`) |
+| `req_32k` `k=1`, `cs=0.0` (100% hit, 240 exp) | Mode 2 (`1.0`) | 41 | **15.81** | 15.36 | 0.00 | 0.27 | 0.15 | 0.00 | **17.94** *(nsys)* | 53.91 (`tg_3s 59.89`) |
 | `req_32k` `k=1`, `cs=0.45` (100% hit, 0 CPU) | Mode 2 (`1.0`) | 121 | **19.85** | 16.99 | **1.40** | **0.71** | **0.72** | 0.00 | **22.33** | 44.78 |
-| `req_32k` `k=6`, `cs=0.0` (0% exp, all `-1`) | Mode 1 (`0.0`) | 41 | **17.63** | 16.96 | 0.00 | 0.40 | 0.26 | 1.76 | **23.25** *(nsys)* | 250.86 |
+| `req_32k` `k=6`, `cs=0.0` (0% exp, all `-1`) | Mode 1 (`0.0`) | 41 | **17.63** | 16.96 | 0.00 | 0.40 | 0.26 | 1.76 | **23.25** *(nsys)* | 250.86 (`tg_3s 275.1`) |
 | `req_32k` `k=6`, `cs=0.0` (~9% cached hits) | Mode 1 (`0.1`) | 41 | **18.78** | 18.11 | 0.00 | 0.42 | 0.25 | 1.77 | **24.31** | 240.98 |
 | `req_32k` `k=6`, `cs=0.0` (100% hit, ~930 exp) | Mode 2 (`1.0`) | 41 | **25.25** | 24.47 | 0.00 | 0.47 | 0.24 | 1.76 | **31.37** *(nsys)* | 180.04 |
-| `req_32k` `k=6`, `cs=0.45` (100% hit, 0 CPU) | Mode 2 (`1.0`) | 121 | **30.70** | 23.95 | **4.40** | **0.90** | **1.40** | 1.80 | **36.25** *(nsys)* | 152.38 |
+| `req_32k` `k=6`, `cs=0.45` (100% hit, 0 CPU) | Mode 2 (`1.0`) | 121 | **30.70** | 23.95 | **4.40** | **0.90** | **1.40** | 1.80 | **36.25** *(nsys)* | 152.38 (`tg_3s 170.4`) |
 | `req_32k` `k=1..6` (`p_min=0.55`), `cs=0.45` | Mode 2 (`1.0`) | 121 | **30.69** | 23.88 | 4.38 | 0.97 | 1.43 | 1.80 | **38.44** | 150.68 |
 | `cobol50k` (`46.4k`) `k=6`, `cs=0.0` (100% hit) | Mode 2 (`1.0`) | 41 | **25.49** | 24.67 | 0.00 | 0.51 | 0.30 | 1.79 | **33.42** | 174.62 |
 
-*(Note: Full `eval` `tg` for Mode 2 includes one-time `~500 ms` `FILL=1.0` bulk prewarm + initial CUDA graph capture; steady-state step wall from CUPTI `nsys` isolates pure steady decode.)*
+### Table 2A-bis: Why `Steady Wall` Exceeds `Steady sched` by `+2.1 to +6.1 ms/step` (Exact Reconciliation)
+
+The gap between `Steady sched` and `Steady Wall` in Table 2A has **two distinct components**:
+1. **Real work outside target `sched` (`+0.89 ms` at `k=1`, `+3.13 - 3.39 ms` at `k=6` on `FORCE_HIT`, and `+7.5 - 8.5 ms` on real T1):**
+   - **`tail_sync` (`~0.60 - 0.80 ms` per ubatch):** `sched` returns immediately after *launching* Split 41/121 asynchronously, so waiting for Layer 39's tail + `lm_head` (`0.34 - 0.68 ms`) + `argmax` + D2H lives in `llama-context.cpp`'s `tail_sync`. With speculative decoding (`k=6`), there are `~2.86` ubatches per verify step (`1` target verify + `~1.86` `dspark` accept/draft ubatches).
+   - **`dspark` drafter forward (`+1.76 - 1.80 ms/step`):** Runs in its own separate `llama_context` / scheduler.
+   - **DFlash target-feature D2H->CPU->H2D copy (`+0.75 - 1.1 ms/step` at `k=6`):** Copies 3 target hidden states via host RAM between target `sched` and `dspark`.
+   - **`set_inputs` + Engram + server verify/SSE loop:** Only `~0.12 - 0.39 ms` on `FORCE_HIT` (repetitive gibberish tokens hit the OS page cache), but **`3.54 - 5.66 ms/step`** on real T1 decode when diverse tokens page-fault from the `125.9 GiB` NVMe Engram file.
+2. **CUPTI `--cuda-graph-trace=node` overhead (`+1.24 - 2.49 ms/step` on `*(nsys)*` rows):** Tracing `2,627 - 3,252` individual graph nodes per step adds `~0.45 - 0.70 us/node`. Meanwhile, full-run `eval tg` is slower than `tg_3s` on Mode 2 because `eval` includes the one-time `~500 ms` `FILL=1.0` bulk prewarm + initial CUDA graph capture on step 1.
+
+| Config | `Steady sched` (no `nsys`) | True Steady Wall (no `nsys`, from `tg_3s`) | Real Work Outside `sched` | `nsys` Steady Wall | CUPTI Node-Trace Overhead |
+|---|---:|---:|---:|---:|---:|
+| **`k=1`, `cs=0.0` (`fh2`, 100%-hit)** | `15.81 ms` | **`16.70 ms`** (`59.89 t/s`) | **`+0.89 ms`** (`tail_sync` `0.60` + `set_inp`/loop `0.29`) | `17.94 ms` | `+1.24 ms` |
+| **`k=6`, `cs=0.0` (`fh1`, 0-exp)** | `17.63 ms` | **`20.76 ms`** (`275.1 t/s @ 5.71`) | **`+3.13 ms`** (`dspark` `1.76` + `tail_sync`/DFlash `1.00` + loop `0.37`) | `23.25 ms` | `+2.49 ms` |
+| **`k=6`, `cs=0.45` (`fh2`, 100%-hit)** | `30.70 ms` | **`34.09 ms`** (`170.4 t/s @ 5.81`) | **`+3.39 ms`** (`dspark` `1.80` + `tail_sync`/DFlash `1.20` + loop `0.39`) | `36.25 ms` | `+2.16 ms` |
 
 ### Table 2B: Exact Millisecond Decomposition vs RTX 5090 Roofline (CUPTI Hardware Timestamps, PDL-Adjusted)
 
@@ -106,6 +122,11 @@ Every column sums to `100.0%` of measured `Wall/step` with zero unaccounted resi
 | **Intra-Graph Kernel Launch Gaps (`<5 us`)** | 0.24 ms | **0.23 ms** | 0.24 ms | **0.25 ms** | 0.25 ms | 0.00 ms | `0.2 us/gap` across `2,627 - 3,252` kernels -- CUDA graphs eliminate intra-split launch overhead. |
 | ***Subtotal: Pure GPU Idle (`GPU_IDLE`)*** | ***5.12 ms*** | ***5.13 ms (28.6%)*** | ***7.35 ms*** | ***7.47 ms (23.8%)*** | ***12.88 ms (35.5%)*** | ***~0.20 ms*** | **Single largest gap vs RTX 5090 roofline!** |
 | **TOTAL STEP WALL-CLOCK (`100.0%`)** | **17.08 ms** | **17.94 ms** | **23.25 ms** | **31.37 ms** | **36.25 ms** | **~7.3 / ~11.6 ms** | **Every millisecond accounted for.** |
+
+**Clarifying notes on Table 2B & Table 2C:**
+- **Where `dspark` (`1.76 ms`) lives in Table 2B:** `dspark`'s 3 GPU layers are included directly inside the `GPU_kern_union` rows (`Dense MUL_MAT`, `MMVQ_MOE`, `FLASH_ATTN`, `RMS_NORM`, etc.) for the `k=6` columns, while the host-side transition between target and `dspark` (sampling, DFlash target-feature D2H/H2D copy, draft graph launch) lives inside `Step Boundary + Engram + dspark Handoff` (`2.04 ms`).
+- **Why `MMVQ_MOE` is slightly lower in `fh2_k6_cs45` (`8.78 ms`) than in `fh2_k6_cs0` (`9.15 ms`):** Under `FORCE_HIT=2`, gibberish output trajectories diverge slightly between runs, yielding fewer distinct routed experts per 6-token batch in `cs=0.45` (`~590` unique hits/step vs `~930` in `cs=0.0`). The measured `+5.41 ms/step` empty-CPU-split GPU-idle tax at `cs=0.45` is therefore a **lower bound** (at identical expert counts, `cs=0.45` would be even slower relative to `cs=0.0`).
+- **Raw vs net time in Table 2C (`1.320 ms` vs `0.40 ms net` for `QUANTIZE_Q8_1`, `3.068 ms` vs `0.10 ms net` for `fixup_uniform`):** Both kernels use Blackwell PDL (`ggml_cuda_pdl_lc` / `ggml_cuda_pdl_sync`) and/or concurrent graph streams, so their raw summed GPU lifetimes overlap heavily with adjacent kernels. Table 2B always reports the **net non-overlapped critical-path time** (sweep-line union), whereas Table 2C reports the **raw per-kernel sum** (with net non-overlapped time in parentheses where PDL hides most of it).
 
 ### Table 2C: Smoking-Gun Kernel Signatures Extracted from CUPTI (`fh1_k1`, `fh2_k1`, `fh2_k6`)
 
@@ -149,7 +170,11 @@ Every column sums to `100.0%` of measured `Wall/step` with zero unaccounted resi
 | **Active-Window DDR5 BW (`%` of `68.5 GB/s`)** | **41.1 GB/s (60.0%)** *(overlapped peak 46.3 GB/s)* | **40.1 GB/s (58.5%)** | **41.7 GB/s (60.9%)** | **41.2 GB/s (60.1%)** | ~39.5 GB/s (57.7%) |
 | **Full-Step Avg DDR5 BW (`%` of `68.5 GB/s`)** | **21.84 GB/s (31.9%)** | **22.64 GB/s (33.1%)** | **26.61 GB/s (38.9%)** | **26.78 GB/s (39.1%)** | **24.54 / 26.1 GB/s (35.8 / 38.1%)** |
 
-*(Note: `real_32k_pf0/pf1` CUPTI traces captured a 5 s window during steady state; `CPU_PF=1` improved full-run `req_32k` `t/s` by `+4.0%` (`43.48 -> 45.20 t/s`), `cobol50k` by `+7.7%` (`40.80 -> 43.94 t/s`), and `req_50k` by `+6.7%` (`27.45 -> 29.28 t/s`). Look closely at `copy_wt` in `PROF_DEC`: `CPU_PF=1` still adds `+3.6 ms` to `copy_wt` (`20.9 -> 24.5 ms`) and `+1.17 ms` to `moe_copy` (`sel_get +0.23, sync_wait +0.94`) because `next_pf` occasionally contends with `sel` D2H on the single copy engine.)*
+*(Reconciling Table 3A numbers -- four subtle points that otherwise look paradoxical:)*
+1. **Why `nsys` Wall (`70.54 ms`) is `+10.0 ms` above `PROF_DEC sched` (`60.5 ms`):** Just as in Table 2A-bis, `PROF_DEC sched` only covers target 40-layer `compute_splits()`. Adding `dspark` (`1.8 ms`) + synchronous Engram NVMe / `set_inputs` / `tail_sync` / DFlash feature bounce (`~5.7 ms`) + CUPTI node-trace overhead (`~2.5 ms`) equals `70.5 ms`.
+2. **Where `cpu_run` (`34.9 ms/step`) lives in the 4-way GPU+PCIe partition:** CUPTI only observes **GPU hardware** (compute + PCIe DMA), not host CPU threads. The 16-thread AVX-512 `cpu_run` executes on the Ryzen 9950X3D **in parallel** with Categories 2 & 3 (`PCIe H2D = 32.33 ms`). Only its **overhang tail** -- the `5.13 ms/step` (`32k`) / `6.43 ms/step` (`cobol50k`) where CPU finishes *after* both GPU and PCIe DMA are already done -- appears inside Category 4 (`BOTH GPU & PCIe IDLE`).
+3. **Why `PCIe H2D IDLE` (`38.21 ms`) is larger than `DDR5 IDLE` (`33.08 ms`):** During the `5.13 ms` CPU-overhang tail, PCIe H2D is idle (`0 GB/s`), but CPU AVX-512 is still reading DDR5 at `~20 GB/s`. Therefore `DDR5 IDLE = PCIe H2D IDLE - CPU_overhang = 38.21 - 5.13 = 33.08 ms` (`46.9%` of step) on `req_32k` and `42.24 - 6.43 = 35.81 ms` (`36.2%` of step) on `cobol50k`.
+4. **Why `req_32k PF=1` shows higher `nsys` `ms/step` (`74.07` vs `70.54 ms`) yet FASTER end-to-end `tg` (`45.20` vs `43.48 t/s`, `+4.0%`):** First, the 5-second `nsys` window (`t=63..68s`) for `PF=1` sampled verify steps with a larger average verify batch `k` (`mean_acc = 3.67` vs `3.55` -> more tokens produced per step and `973 MiB` vs `808 MiB` transferred in that slice, so `t/s = tok_per_step / step_ms` is higher). Second, Windows 11 9950X3D exhibits bimodal thread-placement variance (`~35 ms` vs `~43 ms` `cpu_run`), AND `PF=1` still pays a `+3.6 ms` `copy_wt` spill (`20.9 -> 24.5 ms`, of which `+1.17 ms` is `moe_copy` `sel_get + sync_wait`) when `next_pf` contends with layer `il+1`'s `sel` D2H on the single copy engine -- which is the exact bug targeted by **Rank #4** below.
 
 ### Table 3B: Exact Anatomy of the `23.28 ms` (`32k`) / `26.69 ms` (`cobol50k`) "BOTH GPU & PCIe IDLE" Window
 
@@ -208,6 +233,7 @@ Baseline targets: `req_32k` T1 = `45.0 t/s` (`~70.5 ms/step` steady, `3.32 - 3.4
 | **9** | **Eliminate `38x k_all = concat(raw_k, comp_k, 2)` copy (Backlog #4)** | Pass `raw_k` and `comp_k` directly to sparse FlashAttention (two-buffer gather) to remove the `0.62 - 0.84 ms/step` `concat_cont<uint4, 2>` copy. | `src/models/deepseek41.cpp`, `ggml/src/ggml-cuda/fattn*` | **`-0.6 to -0.8 ms`** / **`-0.7 to -0.9 ms`** | **`+0.4 to +0.5 t/s` (`+0.9 - 1.2%`)** | **`+0.2 t/s` (`+0.6 - 0.7%`)** | Med |
 
 ### Cumulative Projection (Executing Ranks #1 - #8)
+*(Note on additivity: Individual `ms/step` savings in the table above are measured independently against the current baseline; some items partially overlap -- e.g., Rank #2 per-layer CPU/PCIe balancing and Rank #4 free-window prefetch both compress the same miss-transfer window, and Rank #5 skipping empty CPU splits interacts with Rank #3 coalescing D2H. The cumulative projection below discounts overlapping savings conservatively to `~16 - 20 ms/step` on `req_32k` and `~18 - 22 ms/step` on `req_50k` / `cobol50k` rather than summing all 9 rows naively.)*
 - **`req_32k.json` T1 (steady-state `70.5 -> ~51 - 54 ms/step`):** `45.0 t/s` -> **`~60 - 65 t/s`** (`+33 - 44%`).
 - **`req_cobol50k.json` T1 (`99.0 -> ~77 - 81 ms/step`):** `40.8 t/s` -> **`~51 - 55 t/s`** (`+25 - 35%`).
 - **`req_50k.json` T1 (`126.5 -> ~104 - 108 ms/step`):** `30.1 t/s` -> **`~36 - 39 t/s`** (`+20 - 30%`).
