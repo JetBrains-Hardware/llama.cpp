@@ -80,8 +80,10 @@ public:
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
     // calls build synchronously; does not retain user_data
+    // overlap, when non-null in two-pass mode, is expanded after Pass 1 and before Pass 2 (before dma.ready wait)
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+            ggml_tensor * overlap = nullptr) const;
 
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
 

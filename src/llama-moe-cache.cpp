@@ -5811,7 +5811,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
+        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+        ggml_tensor * overlap) const {
     GGML_ASSERT(lookup.slots != nullptr);
 
     if (lookup.pool_lookup != nullptr) {
@@ -5822,6 +5823,10 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     if (lookup.slots_miss != nullptr) {
         // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
         ggml_build_forward_expand(g.gf, experts);
+        if (overlap != nullptr) {
+            // run independent GPU work (e.g. shared expert) inside Split 3*il+1 before event_wait(dma.ready)
+            ggml_build_forward_expand(g.gf, overlap);
+        }
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }

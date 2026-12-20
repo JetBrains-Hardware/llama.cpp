@@ -1562,6 +1562,30 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
 
+        static const bool shexp_overlap = []() {
+            const char * e = std::getenv("LLAMA_DSV41_SHEXP_OVERLAP");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        auto is_dev_tensor = [](const ggml_tensor * t) {
+            return t != nullptr && t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer);
+        };
+        const bool do_shexp_overlap = shexp_overlap && moe_cache != nullptr &&
+                is_dev_tensor(layer.ffn_up_shexp) &&
+                is_dev_tensor(layer.ffn_gate_shexp) &&
+                is_dev_tensor(layer.ffn_down_shexp);
+
+        ggml_tensor * ffn_shexp = nullptr;
+        if (do_shexp_overlap) {
+            // build_ffn does not expand into gf; build_moe_ffn expands ffn_shexp inside Split 3*il+1
+            // right after Pass 1 and before event_wait(dma.ready) when 2-pass MoE cache is active
+            ffn_shexp = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+        }
+
         // the reference normalizes only when it routes to more than one expert
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
@@ -1573,15 +1597,22 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
+                il, logits,
+                /* gate_up_exps */ nullptr,
+                /* selected_experts_in */ nullptr,
+                /* post_exp_norm */ nullptr,
+                /* post_exp_norm_eps */ 1e-5f,
+                /* overlap */ ffn_shexp);
         cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (!do_shexp_overlap) {
+            ffn_shexp = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+        }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

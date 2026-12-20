@@ -831,6 +831,28 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   - Updated `PASSDOWN-decode.md` with the 10-item sequential optimization queue and next-session subagent/opt-in workflow rules.
 - **Parity:** Docs-only commit; worktree source code is bit-identical to Commit 47 (`06076ad78`, `64/64` parity verified).
 
+---
+
+## Commit 53: Overlap DeepSeek-V4.1 shared expert (`ffn_shexp`) inside Split `3*il+1` before `event_wait(dma.ready)` (`src/models/deepseek41.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`)
+
+- **Problem:** In `src/models/deepseek41.cpp`, `ffn_shexp = build_ffn(cur, ...)` was built and expanded after `build_moe_ffn()`, placing all 40 layers of Shared Expert GPU matmuls serially into Split `3*il+3` after `dma.queue` PCIe H2D and `cpu_run` finished (0 GB/s DDR5 window), even though `ffn_shexp` depends only on post-`ffn_norm` `cur`.
+- **Changes:**
+  - Added optional `ggml_tensor * overlap = nullptr` parameter to `llm_graph_context::build_moe_ffn()` and `llama_moe_cache::build_experts()`.
+  - When two-pass MoE cache is active (`lookup.slots_miss != nullptr`) and `overlap != nullptr`, `llama_moe_cache::build_experts()` expands `overlap` into `g.gf` immediately after Pass 1 (`lookup.slots`) and before Pass 2 (`lookup.slots_miss` / `event_wait(dma.ready)`), placing all 4 shared-expert nodes (`ffn_up_shexp`, `ffn_gate_shexp`, `ffn_swiglu`, `ffn_down_shexp`) inside Split `3*il+1` alongside Pass 1 (`submit: first MoE async DMA split at node 15 -> 19`, split count unchanged at `121`, `CUDA0 compute buffer size` unchanged at `88.33 MiB`).
+  - Wired `ffn_shexp` in `src/models/deepseek41.cpp` when `moe_cache != nullptr` and shared-expert weights are device-resident, controlled by `LLAMA_DSV41_SHEXP_OVERLAP` (default `1`).
+- **Measurements (RTX 5090, single-turn T1, `dspark_exp_iq2xxs.gguf`, `18,450 MiB`, `--spec-draft-p-min 0.55`, `cs=0.45`, interleaved A/B pairs `OFF=0` vs `ON=1`, `sleep 8` between restarts):**
+  - `req_32k.json` T1 (`1,117` tok, `acc=779/973 = 80.1%`, `mean_len=3.55`, `hit=71.2%`):
+    - `OFF (A1/A2)`: `43.37 / 44.94` (mean `44.16 t/s`; matched-mode A2 `n=150..300 copy_wt=21.83/22.33/22.31/21.46 ms`)
+    - `ON  (B1/B2)`: **`46.68 / 46.10`** (**mean `46.39 t/s`**, **`+2.23 t/s` / `+5.1%`**; matched-mode B2 vs A2 `44.94 -> 46.10 t/s` [`+2.6%`], `copy_wt` down `-0.92 to -1.31 ms/step` on every window: `20.91/21.29/21.21/20.32 ms`)
+  - `req_cobol50k.json` T1 (`825` tok, `acc=625/751 = 83.2%`, `mean_len=4.29`, `hit=70.5%`):
+    - `OFF (A1/A2)`: `47.96` (slow CPU mode) / `49.03` (fast CPU mode) -> mean `48.50 t/s`
+    - `ON  (B2/B1)`: **`48.58`** (slow CPU mode) / **`50.27`** (fast CPU mode) -> **mean `49.43 t/s`** (**`+0.93 t/s` / `+1.9%`**; matched-mode fast `+1.24 t/s` / `+2.5%`, `copy_wt` down `-1.06 to -1.43 ms/step` on every window)
+  - `req_50k.json` T1 (`99` tok, `acc=73/97 = 75.3%`, `mean_len=3.81`):
+    - `OFF (A1/A2)`: `27.53 / 28.09` (mean `27.81 t/s`)
+    - `ON  (B1/B2)`: **`30.42 / 28.16`** (**mean `29.29 t/s`**, **`+1.48 t/s` / `+5.3%`**)
+- **Parity (`check_compact_parity.py`, `LLAMA_DSV41_SHEXP_OVERLAP=1`):** **`64/64` exact** (`exact_text=True`, `max_lp_diff=0.081178`, `mean_lp_diff=0.002140`, `pp=2255.5 t/s`, `tg=21.29 t/s`).
+
+
 
 
 

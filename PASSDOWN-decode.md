@@ -4,7 +4,8 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
-  - `HEAD` (Commit 52) - `docs : add Step-2 emulation, Shared Expert overlap, and next-session subagent execution plan`
+  - `HEAD` (Commit 53) - `dsv41 : overlap shared expert ffn_shexp inside Split 3*il+1 before dma.ready`
+  - `c00feb542` (Commit 52) - `docs : add Step-2 emulation, Shared Expert overlap, and 10-item execution queue`
   - `13caaa9a2` - `docs : clarify table reconciliations and legends in BOTTLENECK-AUDIT-decode.md` (Commit 51)
   - `f440cd999` - `docs : add BOTTLENECK-AUDIT-decode.md (CUPTI GPU floor & DDR5/PCIe saturation audit)` (Commit 50)
   - `e260f5229` - `docs : update PASSDOWN-decode.md with post-Commit-47 bottleneck re-audit handoff` (Commit 49)
@@ -214,7 +215,7 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
 ### Next-Session Optimization Execution Queue (All 10 Items -- Execute Sequentially Until All Done)
 - **Workloads for every A/B check (NO T2):** `req_32k.json` (`MAX_TOK=1536`, `1,117+` tok), `engine-experiments/tmp/req_cobol50k.json` (`46.4k` ctx, `508 - 825` tok), and `req_50k.json` (`43.6k` ctx, `99` tok); interleaved A/B pairs with `sleep 6 - 8` between restarts; `64/64` parity via `check_compact_parity.py`.
 - **Execution rule:** Delegate each optimization point to a subagent (`Neom`, `thinking: medium`), serialized one writer/benchmark at a time (RTX 5090 + single worktree). Commit every atomic change automatically with a `DEVLOG.md` entry + `Assisted-by: pi`. If an optimization does NOT improve realistic T1 decode (neutral or regresses), keep it cleanly gated behind an **opt-in env flag (default OFF)**, record the measured results in `DEVLOG.md`, commit it, and proceed immediately to the next item until all 10 items are completed:
-  1. **Shared Expert Overlap (`ffn_shexp` in Split `3*il+1` before `event_wait(dma.ready)`):** `src/models/deepseek41.cpp`, `src/llama-moe-cache.cpp` (`-2.2 to -2.5 ms`, `+1.5 t/s` `32k`).
+  1. **[DONE - Commit 53, default ON (`LLAMA_DSV41_SHEXP_OVERLAP=1`)] Shared Expert Overlap (`ffn_shexp` in Split `3*il+1` before `event_wait(dma.ready)`):** `src/models/deepseek41.cpp`, `src/llama-moe-cache.{h,cpp}`, `src/llama-graph.{h,cpp}` (`copy_wt` `-0.92 to -1.43 ms/step`; `req_32k` `44.16 -> 46.39 t/s` [`+5.1%`], `cobol50k` `48.50 -> 49.43 t/s` [`+1.9%`, `+2.5%` fast-mode], `req_50k` `27.81 -> 29.29 t/s` [`+5.3%`], `64/64` exact parity).
   2. **Async Engram NVMe Prefetch/Overlap (`bg_hit=1` in decode):** `src/models/deepseek41.cpp`, `src/llama-context.cpp` (`-3.5 to -4.5 ms`, `+2.5 to +3.2 t/s` `32k`, `+0.7 to +1.0 t/s` `50k`).
   3. **Per-Layer Dynamic CPU/PCIe Share Balancing (cut `5.1 - 6.4 ms` CPU overhang):** `src/llama-moe-cache.cpp` (`-1.8 to -3.5 ms`, `+1.7 to +2.5 t/s` `32k`, `+0.9 to +1.1 t/s` `50k`).
   4. **Eliminate Double-D2H per Layer (`pf_inp` + `moe_copy`) & `k_input_scatter` Bubbles:** `ggml/src/ggml-backend.cpp`, `src/llama-moe-cache.cpp` (`-2.2 to -3.0 ms`, `+1.5 to +2.1 t/s` `32k`, `+0.6 to +0.8 t/s` `50k`).
