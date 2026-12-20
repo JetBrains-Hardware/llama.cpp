@@ -752,6 +752,12 @@ Per-op CUDA profiling (`GGML_CUDA_PROF_OPS=2`, `k=6`) on RTX 5090 (`sm_120`, 170
   - `LLAMA_MOE_CPU_PF=0`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.077615`, `mean_lp_diff=0.003065`.
   - `LLAMA_MOE_CPU_PF=1`: `exact_text=True`, `tok_match=64/64`, `max_lp_diff=0.146778`, `mean_lp_diff=0.003893`.
 
+---
+
+## Commit 46: Update `PASSDOWN-decode.md` with Commit 45 results and prefill-prepared MoE cache handoff (`PASSDOWN-decode.md`)
+
+- Recorded Commit 45 (`4f78d5dcd`, slack-aware per-layer prefetch budgeting for `LLAMA_MOE_CPU_PF=1`: `req_32k.json` T1 `44.41 -> 45.50 t/s` mean / `46.32 t/s` peak, `n=100` `66.54 -> 62.48 ms`, `hit 70.6% -> 73.4%`, `prec 86.9%`; `req_50k.json` T1 `27.58 -> 29.82 t/s`, `hit 56.7% -> 59.3%`; `64/64` parity) and added exact code pointers (`llama-context.cpp`, `llama-moe-cache.cpp`, and `~/llm/engines/strata-src/`) for the next session's focus on preparing the MoE cache from prefill routing statistics + cold-start `share_q`.
+
 
 
 

@@ -4,7 +4,9 @@
 - **Worktree:** `C:/Users/erokh/junie-local-project/engine-experiments/wt-dsv41-unsloth`
 - **Branch:** `erokhins/unsloth-b13171-dsv41`
 - **Latest Commits:**
-  - `HEAD` (Commit 44) - `docs : add PREFETCH-DMA-AUDIT-decode.md (Head-vs-Tail, WDDM overlap, DDR5 utilization)`
+  - `HEAD` (Commit 46) - `docs : update PASSDOWN-decode.md with Commit 45 slack-aware prefetch and prefill-seeding handoff`
+  - `4f78d5dcd` - `moe-cache : add slack-aware per-layer prefetch budgeting for CPU predictor` (Commit 45)
+  - `6b8b965a4` - `docs : add PREFETCH-DMA-AUDIT-decode.md (Head-vs-Tail, WDDM overlap, DDR5 utilization)` (Commit 44)
   - `9441774ff` - `docs : update PASSDOWN-decode.md with Commit 41-42 results and L-2/PCIe handoff` (Commit 43)
   - `0677d21de` - `moe-cache : add opt-in CPU cross-layer predictor with reserved prefetch slots` (Commit 42)
   - `2d9644a8e` - `docs : add ROOFLINE-decode.md with T1 VRAM, timing, roofline, and Belady cache analysis` (Commit 41)
@@ -159,16 +161,40 @@ All measurements below are realistic **single-turn / first-turn (T1) only** (per
   - **Active-Window DDR5 BW:** `49.2 GB/s (71.8%)` steady `32k`, `43.8 GB/s (63.9%)` full `32k`, `38.9 GB/s (56.8%)` cold `50k`.
   - **Full-Step Avg DDR5 BW:** ONLY **`26.6 GB/s (38.9%)`** steady `32k`, **`24.5 GB/s (35.8%)`** full `32k`, **`26.2 GB/s (38.3%)`** cold `50k` -- because **`32.1 - 41.4 ms/step` (Attention + Router + HC + Launch + Drafter) sits at `0 GB/s` DDR5** (`~1.05 - 1.30 GB/step` = ~105-130 experts/step of FREE uncontended `41 GB/s` PCIe/DDR5 slack!).
 
-### Next Session Focus: Prototype Slack-Aware Prefetch Budgeting
-1. **Prototype slack-aware per-layer prefetch budgeting in `src/llama-moe-cache.cpp`** (`LLAMA_MOE_CPU_PF=1` path):
-   - Root cause of Commit 42's `+5.1 ms/step` `copy_wt` regression (`22.45 -> 27.58 ms`): `next_pf` is appended unconditionally behind `fills` on `dma.queue`, so on heavy-miss layers (`fills >= 3-4` experts = `1.2-1.8 ms`), `next_pf` spills past the `~0.50 ms` Attention+Router idle DDR5 window and stalls layer `il+1`.
-   - **Prototype:** Dynamically budget `n_pf` (e.g. `0, 1, 2` experts) per layer from layer `il`'s `fills` count (and/or `cpu` count), issuing Head-only (`r==0` / `r<=1`) prefetches ONLY when `fills + next_pf` fits inside the `cpu_run + next_layer_Attn` slack window (~`1.45 ms/layer` -> e.g. `fills <= budget_thr`), so `next_pf` harvests the idle `0 GB/s` Attention DDR5 window at `41 GB/s` with **zero `copy_wt` spill**!
-   - Also test **hybrid `L-1` / `L-2` (`r==0`, `80%` prec)** on zero-`fills` layers where `dma.queue` is completely idle.
-   - Benchmark strictly on realistic single-turn T1 (`req_32k.json` T1 and `req_50k.json` T1, `18,450 MiB` cache, `dspark_exp_iq2xxs.gguf`, `p_min=0.55`, `cs=0.45`) with `LLAMA_DSV41_PROF_DECODE=1` and verify `64/64` parity.
-2. **Next in queue after slack-aware prefetch:** Cold-start `share_q = 0.45` (remove `g.lru.n_filled == g.lru.main_cap()` gate at `src/llama-moe-cache.cpp:4083` to fix `56.8%` cold-start DDR5 utilization on `req_50k` T1) + prefill-seeded CRF.
+### Completed This Session: Slack-Aware Per-Layer Prefetch Budgeting (Commit 45 `4f78d5dcd`)
+- **File:** `src/llama-moe-cache.cpp` (`LLAMA_MOE_CPU_PF=1` opt-in path, default OFF).
+- **Root cause verified:** In Commit 42 (`BUDGET=0, MAX=2`), appending up to 2 `next_pf` experts unconditionally behind `fills` on `dma.queue` spilled past the `~0.35-0.50 ms` next-layer Attention window on heavy-miss / cold-start (`cpu == 0`) layers, stalling layer `il+1`'s `sel` D2H on RTX 5090's single copy engine (`moe_copy.sync_wait` `0.35 -> 2.79 ms/step`) and Pass 1 (`copy_wt` `22.05 -> 28.06 ms/step`).
+- **Changes:**
+  - Added deterministic per-layer `cpu_predictor::compute_budget(n_fills, n_cpu)` (`budget_mode=2`, `slack_ms=0.65`, `max_pf=1`, `n_pf_slots=1`, `max_rank=1`, `l2_mode=0`): heavy-miss and cold-start layers skip both background prediction and `next_pf` H2D; layers with slack prefetch 1 Head-priority expert (`r==0` sorted before `r<=1`). Also added `LLAMA_MOE_CPU_PF_BUDGET` (`0/1/2/3`), `_FILLS_CAP`, `_SLACK_MS`, `_TIGHT_RANK`, and opt-in `_L2` (`0/1/2`, reusing `w_i8[il+1]` via per-layer `ffn_norm` ratios with zero extra weight RAM).
+  - Upgraded `next_pf.submit_on_queue()` to `h2d_batch_fn` (`cudaMemcpyBatchAsync`), added 2-row specialized AVX-512 VNNI (`vnni_dots_2x<1..6>`), and moved `next_pf.wait_on(backend)` after `promote_prefetched()` so `main_stream` only waits when a reserved slot is promoted.
+- **Verified Measurements (single-turn T1, `dspark_exp_iq2xxs.gguf`, `18,450 MiB`, `p_min=0.55`, `cs=0.45`, interleaved pairs):**
+  - `req_32k.json` T1 (4 fast-mode pairs): Baseline `44.17 - 44.75 t/s` (mean `44.41 t/s`, `n=100 total=66.54 ms`, `copy_wt=22.05`, `cpu_run=38.13`, `hit=70.6%`) vs Commit 42 `41.56 t/s` (`copy_wt=28.06`, `sync_wait=2.79`) vs **Slack-aware default `45.16 - 46.32 t/s`** (**mean `45.50 t/s`**, **`+2.5%` vs base / `+9.5%` vs C42**, `n=100 total=61.40 - 62.98 ms` (`-6.1%`), `copy_wt=23.98 - 24.85`, `cpu_run=31.40 - 32.18` (`-6.25 ms`), `hit=73.4%`, `prec=86.9%`, `-3,517` misses, `-18.8 GiB` PCIe).
+  - `req_50k.json` T1 (interleaved pairs): Baseline `27.45 - 27.92 t/s` (`hit=56.7%`) vs **Slack-aware default `29.82 t/s`** (`+8.1%` vs paired `27.58 t/s`; `27.78` vs `27.45 t/s` in slow-mode pair; `hit=59.3%`, `prec=84.7%`, skipping `401/975` heavy cold-start layers).
+  - Evaluated alternatives: `RANK=0` (`89.1%` prec, `44.14 t/s`, `n=100=61.00 ms`), `MAX=2` (`43.11 / 42.15 t/s`, spills past `~0.35 ms` Attn window), `BUDGET=1` `fills`-only cap (`40.85 - 41.17 t/s`), hybrid `L-2` (`L2=1` triggered on only `1.5-2.1%` of `32k` / `0.1%` of `50k` layers for `<=0.1 pp` hit delta; `L2=2` lowered precision to `83.3%` and delayed submission).
+  - Parity (`check_compact_parity.py`): **`64/64` exact** for both `LLAMA_MOE_CPU_PF=0` and `LLAMA_MOE_CPU_PF=1`.
+  - **Benchmarking note:** Windows 11 9950X3D exhibits bimodal thread placement (`cpu_run` ~35 ms fast vs ~43 ms slow) and occasional startup WDDM OOM at `18450 MiB` (`~510 MiB` free) if back-to-back runs have `<5 s` gap; always run interleaved A/B pairs with `sleep 5` between server restarts.
+
+### Next Session Focus: Prefill-Prepared MoE Cache (Porting Strata's Prefill-Seeding Logic + Cold-Start Fix)
+1. **Inspect both existing codebases first:**
+   - **Our branch (`engine-experiments/wt-dsv41-unsloth`):**
+     - `src/llama-context.cpp:3292` (`moe_cache->vram_lend()`), `:3312` (`moe_cache->vram_reclaim()`), and `:3949, 5971, 6194-6206` (`moe_cache->seed(...)`).
+     - `src/llama-moe-cache.cpp:4260` (`share_q` cold-start gate `g.lru.n_filled == g.lru.main_cap()`), `:4524` (`vram_lend()`), `:4563` (`vram_reclaim()`), and `:4715` (`seed(...)`).
+     - Root cause of cold T1 decode (`56.7%` hit rate on `req_50k` T1, `91.0%` of Belady misses are compulsory cold-start misses): with `LLAMA_MOE_CACHE_PREFILL_BORROW=1` (winning config), `vram_lend()` frees the `18,418 MiB` MoE cache VRAM during prefill (`ubatch=8192`), so existing `seed()` has no VRAM bank to populate, and `vram_reclaim()` re-allocates the cache completely empty (`n_filled = 0`, `crf[] = 0`) right before T1 decode starts! Worse, `share_q = 0` until `n_filled == main_cap()`, forcing the first ~15-18 decode steps (over half of `req_50k` T1!) to run PCIe-only at `38.9 GB/s` (`56.8%` DDR5).
+   - **Strata reference (`C:/Users/erokh/llm/engines/strata-src/`):**
+     - `engine/src/prefill/prefill.cpp:5831` (`if (on_routes) on_routes(l, ids_h, T * K);`)
+     - `engine/src/program/generate.cpp:15441` (`sp.on_routes = ...`)
+     - `engine/include/strata/prefill/prefill.hpp:261-263`
+     - `engine/include/strata/core/expert_source.hpp:673-880` (`STRATA_ADAPT_FETCH` / `STRATA_RAM_ADAPT` / `STRATA_RAM_ADAPT2`)
+2. **Design & prototype prefill-prepared MoE cache for single-turn T1:**
+   - **Collect per-layer expert routing counts during prefill** (even while `vram_lent == true` under `PREFILL_BORROW=1`, with optional recency weighting toward the prompt tail / last ubatch so `req_50k` & `req_32k` prompt-tail experts get prioritized!).
+   - **Prepare the cache on `vram_reclaim()` (before decode token 0):**
+     - Seed `g.lru.crf[]` (and `last_use[]`) from the prefill routing tally AND bulk-pre-warm the top-ranked experts per group into the freshly reclaimed `18,418 MiB` VRAM banks via fast uncontended `41 GB/s` `cudaMemcpyBatchAsync` H2D!
+     - Measure the exact trade-off between **prefill->decode handoff upload cost** (`18.4 GiB / 41 GB/s ~= 0.45 s` full fill, or partial top-K fill e.g. 25%/50%/75%/100% = `0.11 - 0.45 s`!) vs **T1 decode hit rate & wall-clock `t/s` AND total end-to-end wall time (`pp + tg`)** on BOTH `req_50k.json` T1 and `req_32k.json` T1!
+   - **Also test cold-start `share_q = 0.45`** (removing/relaxing `g.lru.n_filled == g.lru.main_cap()` at `src/llama-moe-cache.cpp:4260`) both standalone and combined with prefill seeding + `LLAMA_MOE_CPU_PF=1`.
+   - Measure strictly on realistic single-turn T1 (`req_50k.json` T1 and `req_32k.json` T1, NO T2) with interleaved A/B pairs (`LLAMA_DSV41_PROF_DECODE=1`) and verify `64/64` exact parity (`check_compact_parity.py`).
 
 ### Remaining Backlog (Prioritized)
-- **Prefill-seeded expert cache / CRF + cold-start `share_q` (from Strata `149-prefetch` / `STRATA_RAM_ADAPT2` `prefill.cpp:5831` + `generate.cpp:15390` `sp.on_routes`):** Tally expert routing frequencies during the current request's prefill (especially prompt tail) to seed `crf[]` / pre-warm top slots on `vram_reclaim()`, and allow `cs=0.45` CPU sharing during cold-start fill instead of `share_q = 0` for the first ~15-18 steps (currently forces >50% of `req_50k` T1 to run PCIe-only at `41 GB/s`).
+- **Prefill-prepared MoE cache (Strata prefill-seeding port) + cold-start `share_q`** *(Immediate next session focus above)*
 - **#4:** Eliminate 38x `k_all = ggml_concat(raw_k, comp_k, 2)` copy (`~2.0 ms/step` at `k=6`, `+0.8 to +1.1 t/s`).
 - **#5:** Skip empty CPU splits at scheduler level (`cpu_experts.empty()`, `+0.3 to +0.7 t/s` cold T1, bigger at high hit rates).
 - **#6:** Skip empty Pass 2 in `use_2p` (`fills.empty()`, `+0.1 to +0.3 t/s`).
